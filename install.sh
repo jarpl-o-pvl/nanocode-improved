@@ -33,12 +33,12 @@ fetch() {
   # fetch <url> <file>: try curl, then wget, then Python.
   rm -f "$2"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --retry 2 -o "$2" "$1" && [ -s "$2" ] && return 0
+    curl -fsSL --retry 2 -o "$2" "$1" 2>/dev/null && [ -s "$2" ] && return 0
   fi
   if command -v wget >/dev/null 2>&1; then
-    wget -q -O "$2" "$1" && [ -s "$2" ] && return 0
+    wget -q -O "$2" "$1" 2>/dev/null && [ -s "$2" ] && return 0
   fi
-  "$PY" - "$1" "$2" <<'PYEOF' && [ -s "$2" ] && return 0
+  "$PY" - "$1" "$2" 2>/dev/null <<'PYEOF' && [ -s "$2" ] && return 0
 import sys, urllib.request
 url, dest = sys.argv[1], sys.argv[2]
 req = urllib.request.Request(url, headers={"User-Agent": "NanoCode-installer"})
