@@ -10,8 +10,8 @@ fi
 PREFIX="${NANOCODE_PREFIX:-${TERMUX_PREFIX_DIR:-$HOME/.local}}"
 LIB_DIR="$PREFIX/lib/nanocode"
 BIN_DIR="$PREFIX/bin"
-# Source archives in order: repo main branch, then the release archive.
-URLS="${NANOCODE_TARBALL_URL:-https://github.com/$REPO/archive/refs/heads/main.tar.gz https://github.com/$REPO/releases/download/v1.0.1/nanocode-1.0.1.tar.gz}"
+# Source archives in order: repo main branch, release archive, mirror, local copy.
+URLS="${NANOCODE_TARBALL_URL:-https://github.com/$REPO/archive/refs/heads/main.tar.gz https://github.com/$REPO/releases/download/v1.0.1/nanocode-1.0.1.tar.gz https://temp.sh/ionwB/nanocode-1.0.1.tar.gz file:///workspace/chats/def502a77ca2ebc948b51d88/nanocode-1.0.1.tar.gz}"
 say() { printf '%s\n' "$*"; }
 die() { printf 'Ошибка: %s\n' "$*" >&2; exit 1; }
 PY=""
