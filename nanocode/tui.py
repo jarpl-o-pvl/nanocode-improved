@@ -50,6 +50,7 @@ from .modes import (
 from .files import Workspace, WorkspaceError
 from .github import GitHubClient, GitHubError, collect_workspace_files
 from .installer import Installer
+from .mascot import CAT_FRAMES, CAT_STATES
 from .websearch import SearchError, search_web_checked
 from .ui import system_status
 from .utils import short
@@ -479,7 +480,7 @@ def collect_system(workspace: str | None = None) -> dict:
         "cpu_cores": "N/A", "cpu_threads": "N/A", "cpu_freq": "N/A",
         "gpu_name": "N/A", "gpu_util": "N/A", "gpu_vram": "N/A", "gpu_temp": "N/A",
         "disk_used": "N/A", "disk_free": "N/A", "disk_total": "N/A", "disk_percent": "N/A",
-        "disk_mount": "N/A",
+        "disk_mount": "N/A", "files_count": 0,
     }
     try:
         with open("/etc/os-release", encoding="utf-8") as fh:
@@ -583,6 +584,18 @@ def collect_system(workspace: str | None = None) -> dict:
         info["disk_total"] = format_bytes(usage.total)
         info["disk_percent"] = f"{usage.used / usage.total * 100:.0f}%" if usage.total else "N/A"
         info["disk_mount"] = target
+    except OSError:
+        pass
+    try:
+        target = workspace if workspace and os.path.isdir(workspace) else os.getcwd()
+        count = 0
+        skip = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+        for _dirpath, dirnames, filenames in os.walk(target):
+            dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".")]
+            count += len(filenames)
+            if count >= 5000:
+                break
+        info["files_count"] = count
     except OSError:
         pass
     return info
@@ -821,6 +834,12 @@ class NanoTUI:
         self.q: queue.Queue = queue.Queue()
         self.sysinfo = collect_system(str(self.workspace.root))
         self.sys_time = 0.0
+        self._stream_chars = 0
+        self._perf_tps: float | None = None
+        self._last_elapsed: float | None = None
+        self._changed_files: set[str] = set()
+        self._cat_override: str | None = None
+        self._cat_until = 0.0
         self.pool_state = "Проверка…" if self.pool is None else "● Online"
         self.context_window: int | None = None
         self.model_provider = "N/A"
@@ -1181,6 +1200,9 @@ class NanoTUI:
         self._turn_files = False
         self._last_files = None
         self._mode_switch = None
+        self._stream_chars = 0
+        self._perf_tps = None
+        self._cat_override = None
         # Pick the best mode automatically for big projects, plans and installs.
         recommended = detect_mode(question)
         if recommended and recommended != self.ai_mode:
@@ -2198,6 +2220,7 @@ class NanoTUI:
             if kind == "delta":
                 _k, msg, chunk = event
                 msg["content"] += chunk
+                self._stream_chars += len(chunk)
                 self.dirty_chat = True
                 self._note_new_content()
             elif kind == "done":
@@ -2215,9 +2238,14 @@ class NanoTUI:
                 if blocks:
                     self._last_code = blocks[-1]
                 total = time.perf_counter() - self.busy_start
+                self._last_elapsed = total
+                if self._stream_chars:
+                    self._perf_tps = max(1, self._stream_chars // 4) / max(0.2, total)
                 self.busy = False
                 self.busy_start = 0.0
                 self.active_resp = None
+                self._cat_override = "success" if not stopped else None
+                self._cat_until = time.time() + 2.0
                 self._note_new_content()
                 self._set_status(f"Готово за {total:.1f} с · /copy копирует последний код", 6)
                 self._save()
@@ -2230,9 +2258,13 @@ class NanoTUI:
                     msg["content"] = f"**Ошибка:** {err}"
                 msg["error"] = True
                 self.dirty_chat = True
+                if self.busy_start:
+                    self._last_elapsed = time.perf_counter() - self.busy_start
                 self.busy = False
                 self.busy_start = 0.0
                 self.active_resp = None
+                self._cat_override = "error"
+                self._cat_until = time.time() + 2.5
                 self._save()
                 self._set_status(f"Ошибка: {err}"[:120], 12)
             elif kind == "wait":
@@ -2255,6 +2287,8 @@ class NanoTUI:
                 self.chat["messages"].append(msg)
                 self._last_files = msg
                 self._turn_files = True
+                for item in msg["files"]:
+                    self._changed_files.add(item["path"])
                 self.dirty_chat = True
                 self._note_new_content()
             elif kind == "file_created":
@@ -2282,6 +2316,9 @@ class NanoTUI:
                         item["done"] = True
                     msg["done"] = True
                     msg["title"] = "Files created"
+                    for item in msg["files"]:
+                        if not item.get("error"):
+                            self._changed_files.add(item["path"])
                     self._last_files = None
                     self.dirty_chat = True
                     count = len(msg["files"])
@@ -2291,10 +2328,16 @@ class NanoTUI:
                 self._add_message("assistant", event[1], save=False)
             elif kind == "tool_message":
                 self._add_message("assistant", event[1])
+                if self.busy_start:
+                    self._last_elapsed = time.perf_counter() - self.busy_start
+                    self._cat_override = "success" if len(event) < 3 or event[2] == 0 else "error"
+                    self._cat_until = time.time() + 2.0
                 self.busy = False
                 self.busy_start = 0.0
             elif kind == "search_done":
                 self._add_message("assistant", event[1])
+                if self.busy_start:
+                    self._last_elapsed = time.perf_counter() - self.busy_start
                 self.busy = False
                 self.searching = False
                 self.busy_start = 0.0
@@ -3161,8 +3204,17 @@ class NanoTUI:
             idx += 1
             curses.init_pair(idx, palette["fg"], palette["bg"])
             self._pairs["plain"] = curses.color_pair(idx)
+            idx += 1
+            try:
+                if curses.COLORS >= 256:
+                    curses.init_pair(idx, 208, palette["bg"])
+                    self._pairs["cat"] = curses.color_pair(idx)
+            except curses.error:
+                pass
         except curses.error:
             self._pairs = {}
+        if "cat" not in self._pairs:
+            self._pairs["cat"] = self._pairs.get("warn", 0) | curses.A_BOLD
 
     def _attr(self, name: str, extra: int = 0) -> int:
         return self._pairs.get(name, 0) | extra
@@ -3545,31 +3597,29 @@ class NanoTUI:
         return out
 
     def _thinking_lines(self) -> list[tuple[str, str]]:
+        """Real execution steps from ``self.ops`` (no invented scenario)."""
         out: list[tuple[str, str]] = []
         if self._mode_switch:
             pulse = SPINNER[self._frame % len(SPINNER)]
             out.append((f"  ⟳ Переключаюсь на оптимальный режим работы: {self._mode_switch}… {pulse}", "warn"))
             out.append(("", "fg"))
-        elapsed = time.perf_counter() - (self.busy_start or time.perf_counter())
-        speed = 2.4 if self.ai_mode == "worker" else 1.1
-        steps = (
-            ("Исследую пространство проекта...", "Исследовал пространство проекта"),
-            ("Анализирую структуру файлов...", "Проанализировал структуру файлов"),
-            ("Подготавливаю решение...", "Подготовил решение"),
-        )
-        active = min(len(steps) - 1, int(elapsed / speed))
-        spark = "◈◇◆◇"[self._frame % 4]
         out.append(("  ••• Thinking", "accent"))
         out.append(("  │", "dim"))
-        for i, (doing, done) in enumerate(steps):
-            last = i == len(steps) - 1
-            branch = "└─" if last else "├─"
-            if i < active:
-                out.append((f"  {branch} ✓ {done}", "ok"))
-            elif i == active:
-                out.append((f"  {branch} {spark} {doing}", "warn"))
+        rows: list[tuple[str, str]] = []
+        for op in self.ops:
+            status = op.get("status", "●")
+            text = str(op.get("text", "")).strip() or "Операция"
+            if status == "✓":
+                rows.append((f"✓ {text}", "ok"))
+            elif status == "✕":
+                rows.append((f"✕ {text}", "err"))
             else:
-                out.append((f"  {branch} ◈ {doing}", "dim"))
+                rows.append((f"◈ {text}...", "warn"))
+        if not rows or self.busy:
+            rows.append(("○ Ожидание...", "dim"))
+        for i, (text, style) in enumerate(rows):
+            branch = "└─" if i == len(rows) - 1 else "├─"
+            out.append((f"  {branch} {text}", style))
         return out
 
     def _files_lines(self, msg: dict) -> list[tuple[str, str]]:
@@ -3577,9 +3627,9 @@ class NanoTUI:
         files = msg.get("files") or []
         done_all = bool(msg.get("done"))
         title = msg.get("title") or ("Files created" if done_all else "Creating files")
-        out.append((f"◈ {title}", "accent"))
+        icon = "◈" if not done_all else ("✕" if msg.get("errors") else "✓")
+        out.append((f"{icon} {title}", "accent" if not done_all else ("err" if msg.get("errors") else "ok")))
         out.append(("  │", "dim"))
-        spark = "◈◇◆◇"[self._frame % 4]
         first_pending = next((i for i, f in enumerate(files) if not f.get("done")), None)
         for i, item in enumerate(files):
             last = i == len(files) - 1
@@ -3588,22 +3638,22 @@ class NanoTUI:
             error = item.get("error") or ""
             if item.get("done"):
                 if error:
-                    out.append((f"  {connector} ✕ {path}", "err"))
-                elif done_all:
-                    out.append((f"  {connector} ✓ {path}", "ok"))
+                    out.append((f"  {connector} ✕ Создаю {path} — {error}", "err"))
                 else:
                     out.append((f"  {connector} ✓ Создаю {path}", "ok"))
             elif i == first_pending:
-                out.append((f"  {connector} {spark} Создаю {path}", "warn"))
+                out.append((f"  {connector} ◈ Создаю {path}...", "warn"))
             else:
                 out.append((f"  {connector} ○ Создаю {path}", "dim"))
         if not done_all:
             out.append(("  └─ ○ Ожидание...", "dim"))
         else:
             out.append(("", "fg"))
-            out.append(("✓ Создание файлов завершено", "ok"))
-            for error in msg.get("errors") or []:
-                out.append((f"! {error}", "err"))
+            if msg.get("errors"):
+                for error in msg.get("errors") or []:
+                    out.append((f"✕ {error}", "err"))
+            else:
+                out.append(("✓ Задача завершена", "ok"))
         out.append(("", "fg"))
         return out
 
@@ -3640,14 +3690,46 @@ class NanoTUI:
                 lines.append(("  " + part, style))
         return lines
 
+    def _cat_state(self) -> str:
+        now = time.time()
+        if self._cat_override and now < self._cat_until:
+            return self._cat_override
+        if not self.busy:
+            return "idle"
+        if self.searching:
+            return "searching"
+        active = " ".join(
+            str(op.get("text", "")).lower()
+            for op in self.ops
+            if op.get("status") in ("●",) + SPINNER
+        )
+        if any(word in active for word in ("скач", "установ", "пакет", "загруз", "download")):
+            return "downloading"
+        last = self.chat["messages"][-1] if self.chat["messages"] else {}
+        if "файл" in active or last.get("role") == "files":
+            return "creating"
+        if self._stream_chars > 0:
+            return "coding"
+        return "thinking"
+
+    def _render_cat(self, y: int, x: int) -> bool:
+        state = self._cat_state()
+        spec = CAT_STATES.get(state, CAT_STATES["idle"])
+        fps = {"idle": 4, "thinking": 5, "coding": 9, "creating": 6, "searching": 4,
+               "downloading": 6, "error": 2, "success": 6}.get(state, 4)
+        frame = spec["start"] + int(time.monotonic() * fps) % max(1, spec["count"])
+        rows = CAT_FRAMES[frame % len(CAT_FRAMES)]
+        attr = self._attr("cat")
+        for i, row in enumerate(rows):
+            self._put(y + i, x, row, attr)
+        return True
+
     def _render_sidebar(self, h: int, w: int, left_w: int, right_w: int) -> None:
-        stdscr = self.stdscr
         x0 = left_w
         acc = self._attr("accent")
         dim = self._attr("dim")
         fg = self._attr("fg")
         inner = right_w - 4
-        # border box
         self._put(0, x0, "╭" + "─" * (right_w - 2) + "╮", acc)
         for y in range(1, h - 1):
             self._put(y, x0, "│", acc)
@@ -3656,74 +3738,100 @@ class NanoTUI:
         self._put(0, x0 + 2, " NanoCode ", self._attr("plain"))
         y = 1
         info = self.sysinfo
+        cat_w, cat_h = 16, 7
+        show_cat = h >= 36 and right_w >= cat_w + 4
+        cat_y = h - 1 - cat_h
+        bottom_limit = min(h - 2, cat_y - 1) if show_cat else h - 2
 
         def section(label: str, detail_key: str, lines: list[tuple[str, str]]) -> None:
             nonlocal y
-            if y >= h - 2:
+            if y >= bottom_limit:
                 return
             top_y = y
             self._put(y, x0 + 2, label, acc)
-            # clickable label + rows
             y += 1
             for text, style in lines:
-                if y >= h - 2:
+                if y >= bottom_limit:
                     break
-                wrapped = wrap_line(text, max(4, inner))[:2]
-                for part in wrapped:
-                    if y >= h - 2:
+                for part in wrap_line(text, max(4, inner))[:2]:
+                    if y >= bottom_limit:
                         break
                     attr = {"fg": fg, "dim": dim, "ok": self._attr("ok"), "err": self._attr("err"),
                             "warn": self._attr("warn"), "bar": acc}[style]
                     self._put(y, x0 + 2, part, attr)
                     y += 1
             self.clickables.append((top_y, y - 1, x0 + 1, x0 + right_w - 2, f"detail:{detail_key}"))
-            if y < h - 2:
+            if y < bottom_limit:
                 y += 1
 
         # MODEL
-        model = self.model_name if self.model_name else "N/A"
-        section("MODEL", "model", [(model, "fg")])
-        # PROVIDER
-        section("PROVIDER", "model", [(self.model_provider or "N/A", "fg")])
-        # STATUS
-        status = self.pool_state
+        model = self.model_name or "N/A"
         if self.busy:
             status = f"{SPINNER[self._frame % len(SPINNER)]} Работает"
-        st_style = "ok" if "Online" in status else ("err" if "Offline" in status else "warn")
-        section("STATUS", "model", [(status, st_style)])
-        # TOKENS LEFT
+            st_style = "warn"
+        else:
+            status = self.pool_state
+            st_style = "ok" if "Online" in status else ("err" if "Offline" in status else "warn")
+        section("MODEL", "model", [(model, "fg"), (mode_label(self.ai_mode), "fg"), (status, st_style)])
+
+        # TOKENS
         used = self._tokens_used()
         ctx = self.context_window
         if ctx:
             left = max(0, ctx - used)
             pct = min(100, int(used / ctx * 100))
-            bar_w = max(4, min(inner - 6, 16))
+            bar_w = max(4, min(inner - 2, 14))
             filled = int(bar_w * pct / 100)
-            tok_lines: list[tuple[str, str]] = [
+            section("TOKENS", "tokens", [
                 ("█" * filled + "░" * (bar_w - filled), "bar"),
-                (f"{pct}% · {left} left", "fg"),
-                (f"{used} / {ctx}", "dim"),
-            ]
-            section("TOKENS LEFT", "tokens", tok_lines)
+                (f"{pct}% · {used} / {ctx} · {left} left", "fg"),
+            ])
         else:
-            # No context limit yet: show one compact line instead of a bar of N/A.
-            section("TOKENS LEFT", "tokens", [(f"used {used} · лимит N/A", "dim")])
-        # RAM (hide when unavailable)
+            section("TOKENS", "tokens", [(f"used {used} · окно N/A", "dim")])
+
+        # PERFORMANCE (real: stream speed, task time, completed operations)
+        elapsed = (time.perf_counter() - self.busy_start) if self.busy and self.busy_start else self._last_elapsed
+        speed = "N/A"
+        if self.busy and self._stream_chars and elapsed:
+            speed = f"{max(1, self._stream_chars // 4) / max(0.2, elapsed):.1f} т/с"
+        elif self._perf_tps:
+            speed = f"{self._perf_tps:.1f} т/с"
+        ops = sum(1 for op in self.ops if op.get("status") in ("✓", "✕"))
+        section("PERFORMANCE", "perf", [
+            (f"скорость {speed}", "fg"),
+            (f"время {elapsed:.1f} с" if elapsed is not None else "время N/A", "fg"),
+            (f"операций {ops}", "fg"),
+        ])
+
+        # PROJECT
+        files_count = info.get("files_count", "N/A")
+        changed = len(self._changed_files)
+        project_name = self.workspace.root.name or str(self.workspace.root)
+        section("PROJECT", "project", [
+            (project_name, "fg"),
+            (str(self.workspace.root), "dim"),
+            (f"файлов {files_count} · изменено {changed}", "fg"),
+        ])
+
+        # SYSTEM
+        sys_lines: list[tuple[str, str]] = []
         if info["ram_total"] != "N/A":
-            ram = f"▰ {info['ram_percent']}  {info['ram_used']} / {info['ram_total']}"
-            section("RAM", "ram", [(ram, "fg")])
-        # CPU (hide when unavailable)
+            sys_lines.append((f"RAM {info['ram_percent']} · {info['ram_used']} / {info['ram_total']}", "fg"))
         if info["cpu_percent"] != "N/A":
-            section("CPU", "cpu", [(info["cpu_percent"], "fg")])
-        # GPU (hide when unavailable)
-        if info["gpu_name"] != "N/A":
-            section("GPU", "gpu", [(info["gpu_name"], "fg")])
-        # DISK (hide when unavailable)
+            sys_lines.append((f"CPU {info['cpu_percent']}", "fg"))
+        if info["ram_free"] != "N/A":
+            sys_lines.append((f"свободно {info['ram_free']}", "fg"))
         if info["disk_total"] != "N/A":
-            section("DISK", "disk", [(f"{info['disk_percent']}  {info['disk_used']} / {info['disk_total']}", "fg")])
-        # footer hint
-        if h - 2 > y:
-            self._put(h - 2, x0 + 2, "Клик — подробнее · Ctrl+B скрыть", dim)
+            sys_lines.append((f"диск {info['disk_percent']}", "dim"))
+        if sys_lines:
+            section("SYSTEM", "system", sys_lines)
+
+        # mascot cat at the bottom of the panel (never overlaps the content)
+        if show_cat and y < cat_y:
+            self._render_cat(cat_y, x0 + right_w - 2 - cat_w)
+            self.clickables.append((cat_y, cat_y + cat_h - 1, x0 + right_w - 2 - cat_w, x0 + right_w - 3, "detail:project"))
+        elif show_cat is False and h - 2 > y:
+            self._put(h - 2, x0 + 2, "Клик — подробнее · Ctrl+B", dim)
 
     # ------------------------------------------------------------- modals render
     def _modal_geom(self, h: int, w: int, want_w: int, want_h: int) -> tuple[int, int, int, int]:
@@ -4027,6 +4135,50 @@ class NanoTUI:
                 f"Заполнено: {info['disk_percent']}",
                 "",
                 f"Система: {info['os']} · {info['host']} · {info['kernel']}",
+            ]
+        elif key == "perf":
+            title = "PERFORMANCE · производительность"
+            elapsed = (time.perf_counter() - self.busy_start) if self.busy and self.busy_start else self._last_elapsed
+            speed = "N/A"
+            if self.busy and self._stream_chars and elapsed:
+                speed = f"{max(1, self._stream_chars // 4) / max(0.2, elapsed):.1f} токенов/с"
+            elif self._perf_tps:
+                speed = f"{self._perf_tps:.1f} токенов/с"
+            ops_done = sum(1 for op in self.ops if op.get("status") == "✓")
+            ops_err = sum(1 for op in self.ops if op.get("status") == "✕")
+            lines = [
+                f"Скорость:        {speed}",
+                f"Время задачи:    {f'{elapsed:.1f} с' if elapsed is not None else 'N/A'}",
+                f"Операций:        {ops_done + ops_err} (успешно {ops_done}, ошибок {ops_err})",
+                f"Поток сейчас:    {'да' if self.busy else 'нет'}",
+                "",
+                "Скорость считается по реальному потоку ответа; для короткого ответа она N/A.",
+                "Журнал операций: клик по строке EXECUTION LOG.",
+            ]
+        elif key == "project":
+            title = "PROJECT · проект"
+            files_count = info.get("files_count", "N/A")
+            lines = [
+                f"Название:     {self.workspace.root.name or 'N/A'}",
+                f"Директория:   {self.workspace.root}",
+                f"Файлов:       {files_count}",
+                f"Изменено ИИ:  {len(self._changed_files)}",
+            ]
+            if self._changed_files:
+                lines.append("")
+                lines.append("Изменённые файлы:")
+                lines += [f"  {name}" for name in sorted(self._changed_files)[:20]]
+        elif key == "system":
+            title = "SYSTEM · система"
+            lines = [
+                f"RAM:       {info['ram_used']} / {info['ram_total']} ({info['ram_percent']})",
+                f"Свободно:  {info['ram_free']}",
+                f"CPU:       {info['cpu_percent']} (load {info['cpu_load']})",
+                f"Ядра:      {info['cpu_cores']} / потоки {info['cpu_threads']}",
+                f"Диск:      {info['disk_used']} / {info['disk_total']} ({info['disk_percent']})",
+                "",
+                f"Система: {info['os']} · {info['host']} · {info['kernel']}",
+                "Нажмите на RAM или CPU в панели, чтобы открыть подробности.",
             ]
         elif key == "hotkeys":
             title = "Горячие клавиши"

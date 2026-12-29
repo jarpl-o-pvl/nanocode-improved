@@ -11,6 +11,7 @@
     backdrop: $("#backdrop"),
     menuBtn: $("#menuBtn"),
     sidebarClose: $("#sidebarClose"),
+    panelBtn: $("#panelBtn"),
     projectBtn: $("#projectBtn"),
     projectPath: $("#projectPath"),
     cpuVal: $("#cpuVal"),
@@ -21,7 +22,6 @@
     diskBar: $("#diskBar"),
     toolsVal: $("#toolsVal"),
     modelsVal: $("#modelsVal"),
-    activeModel: $("#activeModel"),
     poolState: $("#poolState"),
     poolDot: $("#poolDot"),
     version: $("#version"),
@@ -47,6 +47,22 @@
     browseGo: $("#browseGo"),
     browseList: $("#browseList"),
     browseError: $("#browseError"),
+    pixelCat: $("#pixelCat"),
+    themeBtn: $("#themeBtn"),
+    themeName: $("#themeName"),
+    pModel: $("#pModel"),
+    pMode: $("#pMode"),
+    pTokUsed: $("#pTokUsed"),
+    pTokLeft: $("#pTokLeft"),
+    pTokCtx: $("#pTokCtx"),
+    pTokBar: $("#pTokBar"),
+    pSpeed: $("#pSpeed"),
+    pElapsed: $("#pElapsed"),
+    pOps: $("#pOps"),
+    pProjName: $("#pProjName"),
+    pProjFiles: $("#pProjFiles"),
+    pProjChanged: $("#pProjChanged"),
+    pMemFree: $("#pMemFree"),
   };
 
   const state = {
@@ -59,6 +75,9 @@
     toolsCount: 0,
     modelsCount: 0,
     sys: null,
+    panel: null,
+    live: null,
+    aiMode: "faster",
     poolState: "loading",
     sheetKind: null,
     browseCurrent: "",
@@ -69,6 +88,8 @@
     pendingText: "",
     greetingIndex: 0,
     greetingHour: -1,
+    theme: "nano",
+    catState: "idle",
   };
 
   /* ------------------------------------------------------------- Greetings */
@@ -404,7 +425,7 @@
     const body = document.createElement("div");
     body.className = "msg__body";
     if (msg.role === "assistant") {
-      body.innerHTML = renderMarkdown(msg.content || "");
+      body.innerHTML = renderMarkdown(visibleAnswer(msg.content || ""));
     } else {
       const p = document.createElement("div");
       p.className = "md";
@@ -430,83 +451,195 @@
     wrap.className = "thinking";
     const head = document.createElement("div");
     head.className = "thinking__head";
-    const spinner = document.createElement("span");
-    spinner.className = "thinking__spinner";
+    const dots = document.createElement("span");
+    dots.className = "thinking__dots";
+    dots.textContent = "•••";
     const icon = document.createElement("span");
     icon.className = "thinking__icon";
     icon.hidden = true;
     const label = document.createElement("span");
     label.className = "thinking__label";
-    label.innerHTML = `Thinking<span class="dots">...</span>`;
-    head.append(spinner, icon, label);
+    label.textContent = "Thinking";
+    const sub = document.createElement("span");
+    sub.className = "thinking__sub";
+    head.append(dots, icon, label, sub);
     const tree = document.createElement("div");
     tree.className = "tree";
     const notice = document.createElement("div");
     notice.className = "thinking__notice";
     wrap.append(head, tree, notice);
     head.addEventListener("click", () => {
-      if (wrap.classList.contains("completed")) wrap.classList.toggle("open");
+      if (wrap.classList.contains("completed")) wrap.classList.toggle("collapsed");
     });
     return wrap;
   }
 
-  const BRANCH_ICONS = { pending: "○", active: "▶", done: "✓", error: "✕", stopped: "■" };
+  /* Icons: active ◈, done ✓, pending ○, error / stopped ✕ */
+  const BRANCH_ICONS = { pending: "○", active: "◈", done: "✓", error: "✕", stopped: "✕" };
 
-  function updateThinking(wrap, branches) {
+  function makeBranch(id) {
+    const node = document.createElement("div");
+    node.className = "branch";
+    node.dataset.id = id;
+    const icon = document.createElement("span");
+    icon.className = "branch__icon";
+    const title = document.createElement("span");
+    title.className = "branch__title";
+    node.append(icon, title);
+    return node;
+  }
+
+  function pendingBranch() {
+    const node = makeBranch("__pending__");
+    node.dataset.pending = "1";
+    node.dataset.status = "pending";
+    $(".branch__icon", node).textContent = BRANCH_ICONS.pending;
+    $(".branch__title", node).textContent = "Ожидание...";
+    return node;
+  }
+
+  function updateThinking(wrap, branches, generating) {
     const tree = $(".tree", wrap);
-    const existing = new Map($$(".branch", tree).map((node) => [node.dataset.id, node]));
+    if (!tree) return;
+    const existing = new Map();
+    for (const node of $$(".branch", tree)) {
+      if (node.dataset.pending === "1") continue;
+      existing.set(node.dataset.id, node);
+    }
     const seen = new Set();
     for (const branch of branches || []) {
-      seen.add(branch.id);
-      let node = existing.get(branch.id);
+      const id = String(branch.id);
+      seen.add(id);
+      let node = existing.get(id);
       if (!node) {
-        node = document.createElement("div");
-        node.className = "branch";
-        node.dataset.id = branch.id;
-        const icon = document.createElement("span");
-        icon.className = "branch__icon";
-        const title = document.createElement("span");
-        title.className = "branch__title";
-        node.append(icon, title);
+        node = makeBranch(id);
         tree.appendChild(node);
       }
-      node.dataset.status = branch.status;
-      $(".branch__icon", node).textContent = BRANCH_ICONS[branch.status] || "○";
-      $(".branch__title", node).textContent = branch.title;
+      if (node.dataset.status !== branch.status) {
+        node.dataset.status = branch.status;
+        $(".branch__icon", node).textContent = BRANCH_ICONS[branch.status] || BRANCH_ICONS.pending;
+      }
+      const title = $(".branch__title", node);
+      if (title.textContent !== branch.title) title.textContent = branch.title;
     }
     for (const [id, node] of existing) {
       if (!seen.has(id)) node.remove();
+    }
+    let pend = null;
+    for (const node of $$(".branch", tree)) if (node.dataset.pending === "1") pend = node;
+    if (generating) {
+      if (!pend) pend = pendingBranch();
+      tree.appendChild(pend); // the waiting step stays at the bottom
+    } else if (pend) {
+      pend.remove();
     }
   }
 
   function setThinkingNotice(wrap, text) {
     const notice = $(".thinking__notice", wrap);
-    if (notice) notice.textContent = text || "";
+    if (notice && notice.textContent !== (text || "")) notice.textContent = text || "";
   }
 
   function finalizeThinking(wrap, branches, ok, stopped) {
     if (!wrap || wrap.classList.contains("completed")) return;
     wrap.classList.add("completed");
+    wrap.classList.toggle("is-error", !ok);
     const head = $(".thinking__head", wrap);
-    const spinner = $(".thinking__spinner", wrap);
     const icon = $(".thinking__icon", wrap);
-    const label = $(".thinking__label", wrap);
-    if (spinner) spinner.remove();
-    icon.hidden = false;
-    const count = (branches || []).length;
-    const steps = count === 1 ? "1 шаг" : count >= 2 && count <= 4 ? `${count} шага` : `${count} шагов`;
-    if (stopped) {
-      icon.textContent = "■";
-      label.textContent = `Остановлено · ${steps}`;
-    } else if (ok) {
-      icon.textContent = "✓";
-      label.textContent = `Готово · ${steps}`;
-    } else {
-      icon.textContent = "✕";
-      icon.style.color = "var(--err)";
-      label.textContent = "Ошибка";
+    const sub = $(".thinking__sub", wrap);
+    if (icon) {
+      icon.hidden = false;
+      icon.textContent = ok ? (stopped ? "■" : "✓") : "✕";
     }
+    if (sub) sub.textContent = stopped ? "· остановлено" : ok ? "· готово" : "· ошибка";
+    updateThinking(wrap, branches, false);
     if (head) head.setAttribute("role", "button");
+  }
+
+  function createFilesElement() {
+    const wrap = document.createElement("div");
+    wrap.className = "filetree";
+    const head = document.createElement("div");
+    head.className = "filetree__head";
+    const icon = document.createElement("span");
+    icon.className = "filetree__icon";
+    icon.textContent = "◈";
+    const label = document.createElement("span");
+    label.className = "filetree__label";
+    label.textContent = "Creating files";
+    head.append(icon, label);
+    const tree = document.createElement("div");
+    tree.className = "tree";
+    wrap.append(head, tree);
+    return wrap;
+  }
+
+  function updateFiles(wrap, files, deletes, done, failed) {
+    const tree = $(".tree", wrap);
+    if (!tree) return;
+    const rows = [];
+    for (const f of files || []) {
+      const path = f.path || "";
+      let title;
+      if (f.status === "error") title = "Создаю " + path + " — " + (f.error || "ошибка");
+      else if (f.status === "active") title = "Создаю " + path + "...";
+      else title = "Создаю " + path;
+      rows.push({ id: path, status: f.status || "pending", title });
+    }
+    for (const path of deletes || []) {
+      rows.push({ id: "del:" + path, status: done ? "done" : "active", title: "Удаляю " + path });
+    }
+    const existing = new Map();
+    for (const node of $$(".branch", tree)) {
+      if (node.dataset.pending === "1") continue;
+      existing.set(node.dataset.id, node);
+    }
+    const seen = new Set();
+    for (const row of rows) {
+      seen.add(row.id);
+      let node = existing.get(row.id);
+      if (!node) {
+        node = makeBranch(row.id);
+        tree.appendChild(node);
+      }
+      if (node.dataset.status !== row.status) {
+        node.dataset.status = row.status;
+        $(".branch__icon", node).textContent = BRANCH_ICONS[row.status] || BRANCH_ICONS.pending;
+      }
+      const t = $(".branch__title", node);
+      if (t.textContent !== row.title) t.textContent = row.title;
+    }
+    for (const [id, node] of existing) {
+      if (!seen.has(id)) node.remove();
+    }
+    let pend = null;
+    for (const node of $$(".branch", tree)) if (node.dataset.pending === "1") pend = node;
+    if (!done) {
+      if (!pend) pend = pendingBranch();
+      tree.appendChild(pend);
+    } else if (pend) {
+      pend.remove();
+    }
+    wrap.classList.toggle("done", Boolean(done) && !failed);
+    wrap.classList.toggle("error", Boolean(failed));
+    const icon = $(".filetree__icon", wrap);
+    if (icon) icon.textContent = failed ? "✕" : done ? "✓" : "◈";
+    const label = $(".filetree__label", wrap);
+    if (label) label.textContent = failed ? "Creating files · ошибка" : "Creating files";
+  }
+
+  function catStateFromBranches(branches, hasDelta, wantsDownload) {
+    const active = (branches || []).filter((b) => b.status === "active");
+    if (!active.length) return "thinking";
+    const ids = active.map((b) => String(b.id)).join(" ");
+    if (ids.includes("search")) return "searching";
+    if (ids.includes("apply")) return "creating";
+    if (ids.includes("download")) return "downloading";
+    if (ids.includes("generate")) {
+      if (hasDelta) return wantsDownload && !ids.includes("apply") ? "downloading" : "coding";
+      return wantsDownload ? "downloading" : "thinking";
+    }
+    return "thinking";
   }
 
   function showMessageError(article, message) {
@@ -518,9 +651,31 @@
     body.appendChild(box);
   }
 
+  /* Hide raw === FILE: ... === blocks from the answer: they are shown in the "Creating files" card. */
+  function visibleAnswer(text) {
+    const lines = String(text || "").split("\n");
+    const out = [];
+    let inBlock = false;
+    const OPEN = /^===\s*(FILE|FILE64|FILEBASE64|DELETE|READ)\b.*===\s*$/;
+    const CLOSE = /^===\s*END FILE\s*===\s*$/;
+    for (const line of lines) {
+      const t = line.trim();
+      if (inBlock) {
+        if (CLOSE.test(t)) inBlock = false;
+        continue;
+      }
+      if (OPEN.test(t)) {
+        inBlock = true;
+        continue;
+      }
+      out.push(line);
+    }
+    return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+
   function scheduleStreamRender(article, contentEl, text) {
     state.pendingArticle = article;
-    state.pendingText = text;
+    state.pendingText = visibleAnswer(text);
     if (state.pendingRender) return;
     state.pendingRender = window.setTimeout(() => {
       state.pendingRender = null;
@@ -553,6 +708,7 @@
     el.composer.classList.add("is-generating");
     el.stopBtn.disabled = false;
     el.topbarState.textContent = "Генерация…";
+    setCat("thinking");
 
     const article = document.createElement("article");
     article.className = "msg";
@@ -583,7 +739,9 @@
     el.chat.appendChild(article);
     scrollToBottom(true);
 
+    const wantsDownload = /(скача|загруз|download|установ)/i.test(clean);
     let branches = [];
+    let filetree = null;
     let raw = "";
     let finished = false;
     let stoppedFlag = false;
@@ -628,10 +786,37 @@
           }
           if (event.type === "phase") {
             branches = event.branches || [];
-            updateThinking(thinking, branches);
+            updateThinking(thinking, branches, true);
+            setCat(catStateFromBranches(branches, raw.length > 0, wantsDownload));
+            scrollToBottom(false);
+          } else if (event.type === "files") {
+            const files = event.files || [];
+            const deletes = event.deletes || [];
+            if (!filetree) {
+              filetree = createFilesElement();
+              body.insertBefore(filetree, stream);
+            }
+            const failed = files.some((f) => f.status === "error");
+            updateFiles(filetree, files, deletes, Boolean(event.done), failed);
+            if (!event.done) setCat("creating");
+            scrollToBottom(false);
+          } else if (event.type === "stats") {
+            state.live = {
+              tokens: event.tokens,
+              tokens_per_sec: event.tokens_per_sec,
+              elapsed: event.elapsed,
+              ops: event.ops,
+              active: true,
+            };
+            applyLiveStats();
+          } else if (event.type === "mode") {
+            updateModeBadge(event);
           } else if (event.type === "delta") {
             raw += event.text || "";
             scheduleStreamRender(article, stream, raw);
+            if (state.catState !== "coding" && state.catState !== "creating") {
+              setCat(catStateFromBranches(branches, true, wantsDownload));
+            }
           } else if (event.type === "notice") {
             setThinkingNotice(thinking, event.text || "");
             scrollToBottom(false);
@@ -646,6 +831,22 @@
             okFlag = event.ok !== false;
             if (event.chat_id) state.chatId = event.chat_id;
             if (typeof event.content === "string") raw = event.content;
+            if (event.stats) {
+              state.live = null;
+              if (state.panel) {
+                state.panel = {
+                  ...state.panel,
+                  performance: {
+                    ...(state.panel.performance || {}),
+                    tokens_per_sec: event.stats.tokens_per_sec,
+                    elapsed: event.stats.elapsed,
+                    ops: event.stats.ops,
+                    active: false,
+                  },
+                };
+                updatePanel(state.panel);
+              }
+            }
             doneReading = true;
           }
         }
@@ -660,7 +861,7 @@
       window.clearTimeout(state.pendingRender);
       state.pendingRender = null;
     }
-    stream.innerHTML = renderMarkdown(raw);
+    stream.innerHTML = renderMarkdown(visibleAnswer(raw));
     if (!finished && !okFlag) {
       finalizeThinking(thinking, branches, false, false);
     }
@@ -678,12 +879,17 @@
     if (okFlag && raw) {
       updatePoolStatus("online");
     }
+    state.live = null;
     state.generating = false;
     state.genId = null;
     el.composer.classList.remove("is-generating");
     el.stopBtn.disabled = false;
     el.topbarState.textContent = "";
+    if (okFlag && !stoppedFlag) setCat("success", 1900);
+    else if (!okFlag) setCat("error", 2600);
+    else setCat("idle");
     scrollToBottom(false);
+    refreshSystem();
     if (window.matchMedia("(min-width: 901px)").matches) el.input.focus({ preventScroll: true });
   }
 
@@ -708,12 +914,55 @@
     input.style.height = `${Math.min(input.scrollHeight, max)}px`;
   }
 
-  /* ------------------------------------------------------------- Sidebar */
+  /* --------------------------------------------------------------- Panel */
   function openSidebar() {
     el.app.classList.add("sidebar-open");
   }
   function closeSidebar() {
     el.app.classList.remove("sidebar-open");
+  }
+
+  function setText(node, value) {
+    if (node && node.textContent !== value) node.textContent = value;
+  }
+
+  function setWidth(node, pct) {
+    if (!node) return;
+    const v = `${Math.max(0, Math.min(100, Number(pct) || 0))}%`;
+    if (node.style.width !== v) node.style.width = v;
+  }
+
+  function fmtNum(n) {
+    const num = Number(n);
+    if (!Number.isFinite(num)) return "N/A";
+    return num.toLocaleString("ru-RU");
+  }
+
+  function fmtElapsed(sec) {
+    const s = Number(sec);
+    if (!Number.isFinite(s)) return "N/A";
+    if (s < 60) return `${s.toFixed(1)} с`;
+    const m = Math.floor(s / 60);
+    const r = Math.round(s - m * 60);
+    return `${m} мин ${String(r).padStart(2, "0")} с`;
+  }
+
+  function modeLabelOf(panel) {
+    const model = (panel && panel.model) || {};
+    const item = ((panel && panel.modes) || []).find((x) => x.key === model.mode);
+    if (item) return `${item.icon} ${item.title}`;
+    return model.mode_title || model.mode || "N/A";
+  }
+
+  function updateModeBadge(event) {
+    state.aiMode = event.mode || state.aiMode;
+    if (state.panel && state.panel.model) {
+      state.panel.model.mode = event.mode || state.panel.model.mode;
+      state.panel.model.mode_title = event.title || state.panel.model.mode_title;
+      setText(el.pMode, modeLabelOf(state.panel));
+    } else if (event.title) {
+      setText(el.pMode, `${event.icon || ""} ${event.title}`.trim());
+    }
   }
 
   function updatePoolStatus(poolState, error) {
@@ -722,28 +971,87 @@
     el.poolDot.classList.toggle("is-offline", poolState === "offline");
     if (poolState === "online") {
       el.poolState.textContent = "Online";
-      el.topbarState.textContent = "";
+      el.topbarState.textContent = state.generating ? "Генерация…" : "";
     } else if (poolState === "offline") {
       el.poolState.textContent = "Offline";
       el.topbarState.textContent = error ? "ИИ недоступен" : "";
     } else {
       el.poolState.textContent = "Проверка…";
-      el.topbarState.textContent = "Проверка моделей…";
+      if (state.generating) el.topbarState.textContent = "Генерация…";
+      else el.topbarState.textContent = "Проверка моделей…";
     }
   }
 
   function updateModel(model) {
     if (!model) return;
     state.model = model;
-    const name = model.mode === "manual" ? model.model : model.model;
-    el.activeModel.textContent = name || "—";
-    el.activeModel.title = `${model.provider_label || ""}${model.model ? " · " + model.model : ""}`;
+    const name = model.model && model.model !== "N/A" ? model.model : "N/A";
+    setText(el.pModel, name);
+    el.pModel.title = `${model.provider_label || ""}${model.model ? " · " + model.model : ""}`.trim();
+    if (state.panel && state.panel.model) {
+      state.panel.model = { ...state.panel.model, ...model };
+      setText(el.pMode, modeLabelOf(state.panel));
+    }
   }
 
   function updateProject(path) {
     state.project = path || "";
-    el.projectPath.textContent = path || "—";
+    setText(el.projectPath, path || "—");
     el.projectPath.title = path || "";
+  }
+
+  /* Themes */
+  const THEMES = { nano: "Nano", amber: "Amber", ocean: "Ocean", matrix: "Matrix", light: "Light" };
+  function setTheme(name) {
+    if (!THEMES[name]) name = "nano";
+    state.theme = name;
+    document.documentElement.dataset.theme = name;
+    setText(el.themeName, THEMES[name]);
+    try { localStorage.setItem("nanocode_theme", name); } catch (_err) { /* ignore */ }
+  }
+
+  function updatePanel(panel) {
+    if (!panel) return;
+    state.panel = panel;
+    const model = panel.model || {};
+    const tokens = panel.tokens || {};
+    const perf = panel.performance || {};
+    const proj = panel.project || {};
+    setText(el.pModel, model.model && model.model !== "N/A" ? model.model : "N/A");
+    el.pModel.title = `${model.provider_label || ""}${model.model ? " · " + model.model : ""}`.trim();
+    setText(el.pMode, modeLabelOf(panel));
+    if (typeof model.mode === "string") state.aiMode = model.mode;
+    if (tokens.used != null) setText(el.pTokUsed, fmtNum(tokens.used));
+    setText(el.pTokLeft, tokens.left != null ? fmtNum(tokens.left) : "N/A");
+    setText(el.pTokCtx, tokens.context != null ? fmtNum(tokens.context) : "N/A");
+    setWidth(el.pTokBar, tokens.percent != null ? tokens.percent : 0);
+    setText(el.pSpeed, perf.tokens_per_sec != null ? `${Number(perf.tokens_per_sec).toFixed(1)} т/с` : "N/A");
+    setText(el.pElapsed, perf.elapsed != null ? fmtElapsed(perf.elapsed) : "N/A");
+    setText(el.pOps, perf.ops != null ? String(perf.ops) : "0");
+    setText(el.pProjName, proj.name || "N/A");
+    setText(el.pProjFiles, proj.files != null ? fmtNum(proj.files) : "N/A");
+    setText(el.pProjChanged, proj.changed != null ? String(proj.changed) : "0");
+    if (proj.path) updateProject(proj.path);
+    const live = state.live;
+    if (live && live.active) {
+      setText(el.pSpeed, live.tokens_per_sec != null ? `${Number(live.tokens_per_sec).toFixed(1)} т/с` : "N/A");
+      setText(el.pElapsed, live.elapsed != null ? fmtElapsed(live.elapsed) : "N/A");
+      setText(el.pOps, live.ops != null ? String(live.ops) : "0");
+    }
+    if (state.sheetKind && el.sheet.classList.contains("open") && ["tokens", "perf", "project", "system"].includes(state.sheetKind)) {
+      renderDetailBody(state.sheetKind, state.sys || {});
+    }
+  }
+
+  function applyLiveStats() {
+    const live = state.live;
+    if (!live) return;
+    setText(el.pSpeed, live.tokens_per_sec != null ? `${Number(live.tokens_per_sec).toFixed(1)} т/с` : "N/A");
+    setText(el.pElapsed, live.elapsed != null ? fmtElapsed(live.elapsed) : "N/A");
+    setText(el.pOps, live.ops != null ? String(live.ops) : "0");
+    if (state.sheetKind === "perf" && el.sheet.classList.contains("open")) {
+      renderDetailBody("perf", state.sys || {});
+    }
   }
 
   function applySystem(data) {
@@ -756,20 +1064,26 @@
     const cpu = parsePercent(info.cpu_percent);
     const ram = parsePercent(info.ram_percent);
     const disk = parsePercent(info.disk_percent);
-    el.cpuVal.textContent = info.cpu_percent !== "N/A" ? `${info.cpu_percent}` : "N/A";
-    el.ramVal.textContent = info.ram_percent !== "N/A" ? `${info.ram_percent}` : "N/A";
-    el.diskVal.textContent = info.disk_percent !== "N/A" ? `${info.disk_percent}` : "N/A";
-    el.cpuBar.style.width = `${cpu}%`;
-    el.ramBar.style.width = `${ram}%`;
-    el.diskBar.style.width = `${disk}%`;
+    setText(el.cpuVal, info.cpu_percent !== "N/A" ? `${info.cpu_percent}` : "N/A");
+    setText(el.ramVal, info.ram_percent !== "N/A" ? `${info.ram_percent}` : "N/A");
+    setText(el.diskVal, info.disk_percent !== "N/A" ? `${info.disk_percent}` : "N/A");
+    setText(el.pMemFree, info.ram_free !== "N/A" ? `${info.ram_free}` : "N/A");
+    setWidth(el.cpuBar, cpu);
+    setWidth(el.ramBar, ram);
+    setWidth(el.diskBar, disk);
     el.cpuVal.title = info.cpu_percent !== "N/A" ? `load ${info.cpu_load}, ${info.cpu_threads} потоков` : "";
     el.ramVal.title = info.ram_total !== "N/A" ? `${info.ram_used} / ${info.ram_total}` : "";
     el.diskVal.title = info.disk_total !== "N/A" ? `${info.disk_used} / ${info.disk_total}` : "";
 
-    el.toolsVal.textContent = String(state.toolsCount);
-    el.modelsVal.textContent = String(state.modelsCount);
+    setText(el.toolsVal, String(state.toolsCount));
+    setText(el.modelsVal, String(state.modelsCount));
     if (data.model) updateModel(data.model);
     updatePoolStatus(data.pool_state, data.pool_state === "offline" ? "нет доступных моделей" : "");
+    if (data.panel) updatePanel(data.panel);
+
+    if (state.sheetKind && el.sheet.classList.contains("open") && ["cpu", "ram", "disk", "system"].includes(state.sheetKind)) {
+      renderDetailBody(state.sheetKind, info);
+    }
   }
 
   function parsePercent(value) {
@@ -784,9 +1098,6 @@
       if (!res.ok) return;
       const data = await res.json();
       applySystem(data);
-      if (state.sheetKind && ["cpu", "ram", "disk"].includes(state.sheetKind) && !el.sheet.hidden) {
-        renderDetailBody(state.sheetKind, data.info || {});
-      }
     } catch (_err) {
       /* network error: keep last values */
     }
@@ -794,11 +1105,17 @@
 
   /* --------------------------------------------------------- Detail sheet */
   const DETAIL_TITLES = {
-    cpu: "CPU",
+    model: "Модель и режим",
+    models: "Модель и режим",
+    tokens: "Токены",
+    perf: "Производительность",
+    project: "Проект",
     ram: "RAM",
-    disk: "Disk",
-    tools: "Tools",
-    models: "Models",
+    cpu: "CPU",
+    disk: "Диск",
+    system: "Система",
+    tools: "Инструменты",
+    theme: "Тема оформления",
   };
 
   function openSheet(kind) {
@@ -826,14 +1143,17 @@
         const data = await res.json();
         if (state.sheetKind !== "tools") return;
         renderTools(data.tools || []);
-      } else if (kind === "models") {
+      } else if (kind === "theme") {
+        renderThemes();
+      } else if (kind === "model" || kind === "models") {
+        if (!state.panel) await refreshSystem();
         const res = await fetch("/api/models", { cache: "no-store" });
         const data = await res.json();
-        if (state.sheetKind !== "models") return;
+        if (state.sheetKind !== kind) return;
         renderModels(data);
         if (data.state === "loading") {
           window.setTimeout(() => {
-            if (state.sheetKind === "models") loadDetail("models");
+            if (state.sheetKind === kind) loadDetail(kind);
           }, 2500);
         }
       } else {
@@ -864,8 +1184,68 @@
   }
 
   function renderDetailBody(kind, info) {
+    const panel = state.panel || {};
     let html = "";
-    if (kind === "cpu") {
+    if (kind === "tokens") {
+      const t = panel.tokens || {};
+      const live = state.live && state.live.active ? state.live : null;
+      html =
+        `<div class="detail-note">Оценка по текущему диалогу (1 токен ≈ 4 символа). Точный лимит берётся из данных модели.</div>` +
+        rowsHtml([
+          ["Использовано", t.used != null ? `${fmtNum(t.used)} токенов` : "N/A"],
+          ["Осталось", t.left != null ? `${fmtNum(t.left)} токенов` : "N/A"],
+          ["Контекстное окно", t.context != null ? `${fmtNum(t.context)} токенов` : "N/A"],
+          ["Заполнено", t.percent != null ? `${t.percent}%` : "N/A"],
+          ["Поток сейчас", live ? `≈ ${fmtNum(live.tokens || 0)} токенов` : "N/A"],
+        ]);
+    } else if (kind === "perf") {
+      const p = panel.performance || {};
+      const live = state.live && state.live.active ? state.live : null;
+      html = rowsHtml([
+        ["Скорость генерации", p.tokens_per_sec != null ? `${Number(p.tokens_per_sec).toFixed(1)} токенов/с` : "N/A"],
+        ["Время последней задачи", p.elapsed != null ? fmtElapsed(p.elapsed) : "N/A"],
+        ["Выполнено операций", p.ops != null ? String(p.ops) : "0"],
+        ["Задача сейчас", live ? "выполняется" : "нет"],
+        ["Токенов в потоке", live ? String(live.tokens || 0) : "N/A"],
+      ]) + `<div class="detail-note">Скорость считается по реальному потоку ответа; при коротком ответе она может быть N/A.</div>`;
+    } else if (kind === "project") {
+      const p = panel.project || {};
+      html = rowsHtml([
+        ["Название", p.name],
+        ["Рабочая директория", p.path || state.project],
+        ["Файлов", p.files != null ? fmtNum(p.files) : "N/A"],
+        ["Изменено ИИ", p.changed != null ? String(p.changed) : "0"],
+      ]);
+    } else if (kind === "system") {
+      html =
+        `<div class="detail-block-title">Память</div>` +
+        rowsHtml([
+          ["Использовано", info.ram_used],
+          ["Свободно", info.ram_free],
+          ["Всего", info.ram_total],
+          ["Загрузка", info.ram_percent],
+        ]) +
+        `<div class="detail-block-title">Процессор</div>` +
+        rowsHtml([
+          ["Модель", info.cpu_name],
+          ["Загрузка", info.cpu_percent],
+          ["Load average", info.cpu_load],
+          ["Ядра / потоки", `${info.cpu_cores} / ${info.cpu_threads}`],
+        ]) +
+        `<div class="detail-block-title">Диск</div>` +
+        rowsHtml([
+          ["Использовано", info.disk_used],
+          ["Свободно", info.disk_free],
+          ["Всего", info.disk_total],
+          ["Точка", info.disk_mount],
+        ]) +
+        `<div class="detail-block-title">Система</div>` +
+        rowsHtml([
+          ["ОС", info.os],
+          ["Хост", info.host],
+          ["Ядро", info.kernel],
+        ]);
+    } else if (kind === "cpu") {
       html =
         `<div class="detail-block-title">Процессор</div>` +
         rowsHtml([
@@ -907,6 +1287,24 @@
     el.sheetBody.innerHTML = html || `<div class="detail-note">Нет данных.</div>`;
   }
 
+  function renderThemes() {
+    let html = `<div class="detail-note">Тема сохраняется в браузере. В терминале доступны 12 тем командой /themes.</div>`;
+    for (const [key, label] of Object.entries(THEMES)) {
+      const on = key === state.theme;
+      html += `<button class="mode-row ${on ? "is-active" : ""}" type="button" data-theme-pick="${key}">
+        <span class="mode-row__main"><span class="mode-row__name">${escapeHtml(label)}</span></span>
+        <span class="mode-row__mark ${on ? "" : "is-off"}">${on ? "●" : "○"}</span>
+      </button>`;
+    }
+    el.sheetBody.innerHTML = html;
+    $$("[data-theme-pick]", el.sheetBody).forEach((btn) => {
+      btn.addEventListener("click", () => {
+        setTheme(btn.dataset.themePick);
+        renderThemes();
+      });
+    });
+  }
+
   function renderTools(tools) {
     if (!tools.length) {
       el.sheetBody.innerHTML = `<div class="detail-note">Инструменты не найдены.</div>`;
@@ -926,7 +1324,22 @@
     const routes = data.routes || [];
     const active = data.active || state.model;
     const selected = data.selected || "";
+    const panel = state.panel || {};
+    const modes = panel.modes || [];
+    const curMode = (panel.model && panel.model.mode) || state.aiMode || "";
     let html = "";
+
+    if (modes.length) {
+      html += `<div><div class="detail-block-title">Режим работы</div>`;
+      for (const m of modes) {
+        const on = m.key === curMode;
+        html += `<button class="mode-row ${on ? "is-active" : ""}" type="button" data-mode-pick="${escapeHtml(m.key)}">
+          <span class="mode-row__main"><span class="mode-row__name">${escapeHtml(`${m.icon || ""} ${m.title}`.trim())}</span><span class="mode-row__sub">${escapeHtml(m.tagline || "")}</span></span>
+          <span class="mode-row__mark ${on ? "" : "is-off"}">${on ? "●" : "○"}</span>
+        </button>`;
+      }
+      html += `</div>`;
+    }
 
     html += `<div><div class="detail-block-title">Активная модель</div>${rowsHtml([
       ["Режим", selected ? "выбрана вручную" : "авто (бесплатный пул)"],
@@ -963,6 +1376,28 @@
 
     el.sheetBody.innerHTML = html;
 
+    $$("[data-mode-pick]", el.sheetBody).forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        btn.disabled = true;
+        try {
+          const res = await fetch("/api/mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ mode: btn.dataset.modePick || "faster" }),
+          });
+          const result = await res.json();
+          if (!res.ok || !result.ok) throw new Error(result.error || "Не удалось выбрать режим");
+          if (result.panel) updatePanel(result.panel);
+          await loadDetail(state.sheetKind || "model");
+          refreshSystem();
+        } catch (err) {
+          el.sheetBody.insertAdjacentHTML(
+            "afterbegin",
+            `<div class="detail-error">${escapeHtml(err.message || "Ошибка")}</div>`
+          );
+        }
+      });
+    });
     $$(".model-row", el.sheetBody).forEach((btn) => {
       btn.addEventListener("click", async () => {
         const spec = btn.dataset.spec || "auto";
@@ -976,7 +1411,7 @@
           const result = await res.json();
           if (!res.ok || !result.ok) throw new Error(result.error || "Не удалось выбрать модель");
           updateModel(result.model);
-          await loadDetail("models");
+          await loadDetail(state.sheetKind || "model");
           refreshSystem();
         } catch (err) {
           el.sheetBody.insertAdjacentHTML(
@@ -995,7 +1430,7 @@
           await fetch("/api/models?refresh=1", { cache: "no-store" });
           el.sheetBody.innerHTML = `<div class="detail-note">Ищу доступные бесплатные модели…</div>`;
           window.setTimeout(() => {
-            if (state.sheetKind === "models") loadDetail("models");
+            if (state.sheetKind) loadDetail(state.sheetKind);
           }, 1800);
         } catch (_err) {
           refreshBtn.disabled = false;
@@ -1084,11 +1519,109 @@
     }
   }
 
+  /* --------------------------------------------------------- Mascot cat */
+  const CAT = {
+    W: 32,
+    H: 28,
+    TOTAL: 34,
+    states: {
+      idle: { start: 0, count: 8, fps: 4 },
+      thinking: { start: 8, count: 4, fps: 5 },
+      coding: { start: 12, count: 4, fps: 9 },
+      creating: { start: 16, count: 4, fps: 6 },
+      searching: { start: 20, count: 4, fps: 4 },
+      downloading: { start: 24, count: 4, fps: 6 },
+      error: { start: 28, count: 2, fps: 2 },
+      success: { start: 30, count: 4, fps: 6 },
+    },
+  };
+  const cat = { frame: 0, scale: 3, timer: 0, revert: 0 };
+  const motionQuery = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  function catScale() {
+    const w = window.innerWidth;
+    if (w <= 370) return 1;
+    if (w <= 900) return 2;
+    return 3;
+  }
+
+  function catDraw() {
+    if (!el.pixelCat) return;
+    const st = CAT.states[state.catState] || CAT.states.idle;
+    const frame = motionQuery.matches ? 0 : (cat.frame % st.count);
+    el.pixelCat.style.backgroundPosition = `${-(st.start + frame) * CAT.W * cat.scale}px 0`;
+  }
+
+  function catLayout() {
+    if (!el.pixelCat) return;
+    cat.scale = catScale();
+    el.pixelCat.style.width = `${CAT.W * cat.scale}px`;
+    el.pixelCat.style.height = `${CAT.H * cat.scale}px`;
+    el.pixelCat.style.backgroundSize = `${CAT.TOTAL * CAT.W * cat.scale}px ${CAT.H * cat.scale}px`;
+    catDraw();
+  }
+
+  function catTick() {
+    cat.timer = 0;
+    if (document.hidden || motionQuery.matches) return;
+    const st = CAT.states[state.catState] || CAT.states.idle;
+    cat.frame = (cat.frame + 1) % st.count;
+    catDraw();
+    cat.timer = window.setTimeout(catTick, 1000 / st.fps);
+  }
+
+  function catRestart() {
+    if (cat.timer) window.clearTimeout(cat.timer);
+    cat.timer = 0;
+    cat.frame = 0;
+    catDraw();
+    if (!document.hidden && !motionQuery.matches) {
+      const st = CAT.states[state.catState] || CAT.states.idle;
+      cat.timer = window.setTimeout(catTick, 1000 / st.fps);
+    }
+  }
+
+  function setCat(name, holdMs) {
+    if (!CAT.states[name]) name = "idle";
+    if (cat.revert) {
+      window.clearTimeout(cat.revert);
+      cat.revert = 0;
+    }
+    if (state.catState !== name) {
+      state.catState = name;
+      catRestart();
+    }
+    if (holdMs) {
+      cat.revert = window.setTimeout(() => {
+        cat.revert = 0;
+        setCat("idle");
+      }, holdMs);
+    }
+  }
+
+  function catInit() {
+    catLayout();
+    catRestart();
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        if (cat.timer) window.clearTimeout(cat.timer);
+        cat.timer = 0;
+      } else {
+        catRestart();
+      }
+    });
+    const onMotion = () => catRestart();
+    if (typeof motionQuery.addEventListener === "function") motionQuery.addEventListener("change", onMotion);
+    else if (typeof motionQuery.addListener === "function") motionQuery.addListener(onMotion);
+  }
+
   /* ------------------------------------------------------------- Bootstrap */
   function bindEvents() {
     el.menuBtn.addEventListener("click", openSidebar);
+    el.panelBtn.addEventListener("click", openSidebar);
     el.sidebarClose.addEventListener("click", closeSidebar);
     el.backdrop.addEventListener("click", closeSidebar);
+    el.themeBtn.addEventListener("click", () => openSheet("theme"));
 
     $$("[data-detail]").forEach((btn) => {
       btn.addEventListener("click", () => openSheet(btn.dataset.detail));
@@ -1167,6 +1700,7 @@
     window.addEventListener("resize", () => {
       autoGrow();
       syncViewport();
+      catLayout();
     });
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", syncViewport);
@@ -1215,6 +1749,7 @@
       updateProject(data.project);
       state.browseCurrent = data.project;
       el.version.textContent = data.version || "";
+      if (data.mode) state.aiMode = data.mode;
       if (data.chat) {
         state.chatId = data.chat.id;
         state.messages = (data.chat.messages || []).filter((m) => m && (m.role === "user" || m.role === "assistant"));
@@ -1224,8 +1759,8 @@
       if (data.pool) {
         state.toolsCount = data.pool.tools_count || 0;
         state.modelsCount = data.pool.models_count || 0;
-        el.toolsVal.textContent = String(state.toolsCount);
-        el.modelsVal.textContent = String(state.modelsCount);
+        setText(el.toolsVal, String(state.toolsCount));
+        setText(el.modelsVal, String(state.modelsCount));
         updatePoolStatus(data.pool.state, data.pool.error);
       }
     } catch (err) {
@@ -1237,6 +1772,8 @@
 
   async function init() {
     bindEvents();
+    try { setTheme(localStorage.getItem("nanocode_theme") || "nano"); } catch (_err) { setTheme("nano"); }
+    catInit();
     updateGreeting(true);
     window.setInterval(() => updateGreeting(false), 45000);
     window.setInterval(() => {
@@ -1245,7 +1782,9 @@
     syncViewport();
     await loadState();
     await refreshSystem();
-    window.setInterval(refreshSystem, 2500);
+    window.setInterval(() => {
+      if (!document.hidden) refreshSystem();
+    }, 2500);
     window.setTimeout(() => {
       if (window.matchMedia("(min-width: 901px)").matches) {
         try { el.input.focus({ preventScroll: true }); } catch (_e) { /* ignore */ }

@@ -12,18 +12,21 @@ import mimetypes
 import os
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
-from . import __version__
+from . import APP_NAME, __version__
 from .ai import AIError, build_pool, provider_label, route_from_spec, stream_chat
-from .builder import apply_blocks, build_system_prompt, describe_result
+from .builder import apply_blocks, build_system_prompt, describe_result, parse_blocks
 from .config import Config, load_config, save_config
 from .files import Workspace, WorkspaceError
-from .tui import SYSTEM_PROMPT, collect_system, load_chats, save_chats
+from .modes import MODE_ORDER, MODES, detect_mode, mode_params, mode_prompt, mode_title
+from .tui import SYSTEM_PROMPT, collect_system, estimate_tokens, load_chats, save_chats
 from .utils import short
 from .websearch import SearchError, search_web_checked
 
@@ -88,6 +91,12 @@ class WebState:
         self.pool_state = "loading"
         self.gens: dict[str, dict[str, Any]] = {}
         self.active_chats: set[str] = set()
+        self.ai_mode = self.cfg.ai_mode if self.cfg.ai_mode in MODES else "faster"
+        self.changed_files: set[str] = set()
+        self.context_window: int | None = None
+        self._ctx_model: str | None = None
+        self.current_gen: dict[str, Any] | None = None
+        self.last_perf: dict[str, Any] = {"tokens_per_sec": None, "elapsed": None, "ops": 0}
         threading.Thread(target=self._discover_pool, daemon=True).start()
 
     # ------------------------------------------------------------ chats
@@ -202,6 +211,131 @@ class WebState:
             "model": "N/A" if state != "loading" else "Проверка…",
         }
 
+    # ------------------------------------------------------ panel / stats
+    def set_mode(self, mode: str) -> bool:
+        if mode not in MODES:
+            return False
+        with self.lock:
+            self.ai_mode = mode
+            self.cfg.ai_mode = mode
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        return True
+
+    def project_stats(self) -> tuple[int, int]:
+        """Real file count of the workspace and files changed by the AI."""
+        root = self.workspace.root
+        count = 0
+        skip = {".git", "node_modules", "__pycache__", ".venv", "venv"}
+        try:
+            for dirpath, dirnames, filenames in os.walk(root):
+                dirnames[:] = [d for d in dirnames if d not in skip and not d.startswith(".")]
+                count += len(filenames)
+                if count >= 5000:
+                    break
+        except OSError:
+            pass
+        with self.lock:
+            changed = len(self.changed_files)
+        return count, changed
+
+    def tokens_used(self) -> int:
+        """Estimate of the tokens in the current dialog (1 token ~ 4 chars)."""
+        with self.lock:
+            messages = list(self.chat["messages"])
+        total = 0
+        for m in messages:
+            total += estimate_tokens(m.get("content", ""))
+        return total
+
+    def _ensure_context_window(self, model: dict) -> None:
+        model_id = str(model.get("model") or "")
+        if not model_id or model_id in ("N/A", "Проверка…") or "/" not in model_id:
+            return
+        if self._ctx_model == model_id:
+            return
+        self._ctx_model = model_id
+        threading.Thread(target=self._fetch_context_window, args=(model_id,), daemon=True).start()
+
+    def _fetch_context_window(self, model_id: str) -> None:
+        """Ask the OpenRouter model list for the real context length."""
+        try:
+            url = self.cfg.openrouter_base.rstrip("/") + "/models"
+            req = urllib.request.Request(
+                url, headers={"User-Agent": f"{APP_NAME}/{__version__}", "Accept": "application/json"}
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                data = json.loads(resp.read(3_000_000).decode("utf-8", "replace"))
+            for item in data.get("data", []):
+                if isinstance(item, dict) and item.get("id") == model_id:
+                    ctx = item.get("context_length")
+                    if isinstance(ctx, (int, float)) and ctx > 0:
+                        with self.lock:
+                            self.context_window = int(ctx)
+                        break
+        except Exception:
+            pass
+
+    def panel_payload(self, info: dict) -> dict:
+        self._ensure_context_window(self.active_model())
+        with self.lock:
+            model = self.active_model()
+            state = self.pool_state
+            mode = self.ai_mode
+            ctx = self.context_window
+            gen = dict(self.current_gen) if self.current_gen else None
+            last = dict(self.last_perf)
+            used = self.tokens_used()
+            changed = len(self.changed_files)
+        files_count, changed = self.project_stats()
+        if gen:
+            elapsed = max(0.0, time.perf_counter() - float(gen.get("started", time.perf_counter())))
+            tokens = int(gen.get("tokens", 0))
+            tps = round(tokens / elapsed, 1) if elapsed >= 0.8 and tokens > 0 else None
+            ops = int(gen.get("ops", 0))
+            active = True
+        else:
+            elapsed = last.get("elapsed")
+            tps = last.get("tokens_per_sec")
+            ops = int(last.get("ops", 0) or 0)
+            active = False
+        tokens_left = max(0, ctx - used) if ctx else None
+        percent = min(100, round(used / ctx * 100)) if ctx else None
+        return {
+            "model": {
+                **model,
+                "mode": mode,
+                "mode_title": mode_title(mode),
+                "status": state,
+                "generating": active,
+            },
+            "tokens": {
+                "used": used,
+                "context": ctx,
+                "left": tokens_left,
+                "percent": percent,
+                "estimated": True,
+            },
+            "performance": {
+                "tokens_per_sec": tps,
+                "elapsed": round(elapsed, 1) if elapsed is not None else None,
+                "ops": ops,
+                "active": active,
+            },
+            "project": {
+                "name": self.workspace.root.name or str(self.workspace.root),
+                "path": str(self.workspace.root),
+                "files": files_count,
+                "changed": changed,
+            },
+            "modes": [
+                {"key": key, "title": MODES[key]["title"], "icon": MODES[key]["icon"], "tagline": MODES[key]["tagline"]}
+                for key in MODE_ORDER
+            ],
+        }
+
     # ------------------------------------------------------------ state
     def snapshot(self) -> dict:
         with self.lock:
@@ -230,6 +364,7 @@ class WebState:
                     "notes": list(self.pool.discovery_notes) if self.pool else [],
                 },
                 "generating": bool(self.active_chats),
+                "mode": self.ai_mode,
             }
 
     def system_payload(self) -> dict:
@@ -243,12 +378,20 @@ class WebState:
             "models_count": len(self.model_routes()),
             "model": model,
             "pool_state": state,
+            "panel": self.panel_payload(info),
         }
 
     # ------------------------------------------------------- generation
     def generate(self, chat_id: str | None, text: str, gen_id: str | None, emit) -> None:
-        """Run one chat turn and push SSE events through ``emit``."""
+        """Run one chat turn and push SSE events through ``emit``.
+
+        Every Thinking branch comes from a real step: opening the workspace,
+        studying the project tree, resolving the model route, streaming the
+        answer, writing files (with real per-file events), reading files back
+        and checking the result on disk.
+        """
         gen_id = gen_id or uuid.uuid4().hex
+        started = time.perf_counter()
         with self.lock:
             chat = self.chat
             if chat_id and chat_id != chat["id"]:
@@ -260,9 +403,18 @@ class WebState:
                 emit({"type": "error", "message": "Генерация уже идёт. Дождитесь ответа или нажмите «Остановить»."})
                 return
             cancel = threading.Event()
-            gen = {"cancel": cancel, "resp": None, "chat_id": chat["id"], "gen_id": gen_id}
+            gen = {
+                "cancel": cancel,
+                "resp": None,
+                "chat_id": chat["id"],
+                "gen_id": gen_id,
+                "started": started,
+                "tokens": 0,
+                "ops": 0,
+            }
             self.gens[gen_id] = gen
             self.active_chats.add(chat["id"])
+            self.current_gen = {"started": started, "tokens": 0, "ops": 0}
             user_msg = {"role": "user", "content": text, "time": time.time()}
             chat["messages"].append(user_msg)
             assistant = {"role": "assistant", "content": "", "time": time.time()}
@@ -271,6 +423,35 @@ class WebState:
         self._save()
 
         branches: list[dict[str, str]] = []
+        emit_lock = threading.Lock()
+
+        def safe_emit(event: dict) -> None:
+            with emit_lock:
+                try:
+                    emit(event)
+                except Exception:
+                    pass
+
+        def done_ops() -> int:
+            return sum(1 for b in branches if b["status"] in ("done", "error", "stopped"))
+
+        def push_stats() -> None:
+            elapsed = time.perf_counter() - started
+            tps = round(gen["tokens"] / elapsed, 1) if elapsed >= 0.8 and gen["tokens"] else None
+            with self.lock:
+                if self.current_gen is not None:
+                    self.current_gen["ops"] = done_ops()
+                self.last_perf = {"tokens_per_sec": tps, "elapsed": round(elapsed, 1), "ops": done_ops()}
+            safe_emit(
+                {
+                    "type": "stats",
+                    "tokens": gen["tokens"],
+                    "tokens_per_sec": tps,
+                    "elapsed": round(elapsed, 1),
+                    "ops": done_ops(),
+                    "active": True,
+                }
+            )
 
         def phase(bid: str, title: str, status: str) -> None:
             for b in branches:
@@ -280,29 +461,59 @@ class WebState:
                     break
             else:
                 branches.append({"id": bid, "title": title, "status": status})
-            emit({"type": "phase", "branches": [dict(b) for b in branches]})
+            safe_emit({"type": "phase", "branches": [dict(b) for b in branches]})
+            push_stats()
 
         def notice(message: str) -> None:
-            emit({"type": "notice", "text": message})
+            safe_emit({"type": "notice", "text": message})
 
         completed = False
         stopped = False
         summary = ""
         error_text: str | None = None
         route = None
+        applied_total: dict[str, Any] = {"files": [], "deleted": [], "errors": [], "reads": []}
         try:
-            # 1. Real request analysis: clean text and prepare the turn.
+            # 1. Real workspace check: the working directory must exist.
+            phase("dir", "Открываю рабочую директорию", "active")
+            root = self.workspace.root
+            if not root.is_dir():
+                raise AIError(f"Рабочая папка не найдена: {root}")
+            phase("dir", "Открыл рабочую директорию", "done")
+
+            # 2. Real request analysis: clean text and prepare the turn.
             phase("analysis", "Анализирую запрос", "active")
             question = (text or "").strip()
             if not question:
                 raise AIError("Пустой запрос.")
-            time.sleep(0.12)
-            phase("analysis", "Анализирую запрос", "done")
+            recommended = detect_mode(question)
+            if recommended and recommended != self.ai_mode:
+                self.set_mode(recommended)
+                safe_emit(
+                    {
+                        "type": "mode",
+                        "mode": recommended,
+                        "title": mode_title(recommended),
+                        "icon": MODES[recommended]["icon"],
+                    }
+                )
+                notice(f"Режим переключён: {mode_title(recommended)}")
+            mode_key = self.ai_mode
+            phase("analysis", "Проанализировал запрос", "done")
 
-            # 2. Real context study: read workspace tree and chat history.
-            phase("context", "Изучаю контекст проекта", "active")
+            # 3. Real context study: read workspace tree and chat history.
+            phase("context", "Изучаю структуру проекта", "active")
+            try:
+                tree_files = self.workspace.list_tree(max_depth=2)
+            except Exception:
+                tree_files = []
             messages: list[dict[str, str]] = [
-                {"role": "system", "content": build_system_prompt(self.workspace, SYSTEM_PROMPT)}
+                {
+                    "role": "system",
+                    "content": build_system_prompt(
+                        self.workspace, SYSTEM_PROMPT + "\n" + mode_prompt(mode_key)
+                    ),
+                }
             ]
             with self.lock:
                 history = [m for m in chat["messages"][:-1]]
@@ -311,7 +522,7 @@ class WebState:
                     continue
                 if m.get("role") in ("user", "assistant") and m.get("content"):
                     messages.append({"role": m["role"], "content": m["content"]})
-            phase("context", "Изучаю контекст проекта", "done")
+            phase("context", f"Изучил структуру проекта · файлов: {len(tree_files)}", "done")
 
             # Optional real web search with the /search command.
             search_query = question[8:].strip() if question.lower().startswith("/search ") else ""
@@ -330,17 +541,26 @@ class WebState:
                         )
                         messages.append({"role": "system", "content": "Результаты веб-поиска:\n" + ctx})
                         notice(f"Найдено источников: {len(results)}")
+                        phase("search", f"Нашёл источники: {len(results)}", "done")
                     else:
                         messages.append({"role": "system", "content": "Веб-поиск не дал результатов."})
-                    phase("search", "Ищу в интернете", "done")
+                        phase("search", "Веб-поиск не дал результатов", "done")
                 except SearchError as exc:
                     messages.append(
                         {"role": "system", "content": f"Веб-поиск недоступен: {exc}. Скажи пользователю об ошибке."}
                     )
-                    phase("search", "Ищу в интернете", "error")
+                    phase("search", f"Поиск недоступен: {short(str(exc), 40)}", "error")
                     notice(f"Поиск недоступен: {exc}")
 
-            # 3. Real planning: resolve the model route.
+            if cancel.is_set():
+                stopped = True
+                phase("generate", "Генерация остановлена", "stopped")
+                with self.lock:
+                    assistant["stopped"] = True
+                completed = True
+                raise StopIteration
+
+            # 4. Real planning: resolve the model route.
             phase("plan", "Планирую решение", "active")
             if not self.cfg.selected_model:
                 deadline = time.time() + 8.0
@@ -360,20 +580,32 @@ class WebState:
                 route = pool.workers[0].route
             else:
                 route = route_from_spec(self.cfg, self.cfg.selected_model)
-            phase("plan", "Планирую решение", "done")
-            emit({"type": "route", "provider": provider_label(route.provider), "model": route.model})
+            phase("plan", "Подготовил план решения", "done")
+            safe_emit({"type": "route", "provider": provider_label(route.provider), "model": route.model})
 
-            # 4. Real generation with streaming, up to three file rounds.
+            # 5. Real generation with streaming, up to three file rounds.
+            temperature, max_tokens = mode_params(mode_key)
             active_branch = "generate"
-            phase(active_branch, "Генерирую результат", "active")
+            phase(active_branch, "Генерирую ответ", "active")
             accum = {"text": ""}
             full_so_far = ""
+            last_stats = [time.perf_counter()]
 
             def on_delta(chunk: str) -> None:
                 accum["text"] += chunk
                 with self.lock:
                     assistant["content"] = full_so_far + accum["text"]
-                emit({"type": "delta", "text": chunk})
+                full_chars = len(full_so_far) + len(accum["text"])
+                tokens = max(0, full_chars // 4)
+                gen["tokens"] = tokens
+                with self.lock:
+                    if self.current_gen is not None:
+                        self.current_gen["tokens"] = tokens
+                safe_emit({"type": "delta", "text": chunk})
+                now = time.perf_counter()
+                if now - last_stats[0] >= 0.35:
+                    last_stats[0] = now
+                    push_stats()
 
             def on_resp(resp) -> None:
                 gen["resp"] = resp
@@ -387,29 +619,107 @@ class WebState:
                     on_delta,
                     cancel,
                     on_response=on_resp,
-                    max_tokens=2400,
-                    temperature=0.4,
+                    max_tokens=max_tokens,
+                    temperature=temperature,
                     on_wait=lambda sec: notice(f"Лимит бесплатного ИИ: жду {int(sec)} с…"),
                     on_notice=notice,
                 )
                 full_so_far += text_part
+                tokens = max(gen["tokens"], len(text_part) // 4)
+                gen["tokens"] = tokens
                 with self.lock:
                     assistant["content"] = full_so_far
+                    if self.current_gen is not None:
+                        self.current_gen["tokens"] = tokens
                 if stopped or cancel.is_set():
                     break
-                phase(active_branch, "Генерирую результат", "done")
+                phase(active_branch, "Сгенерировал ответ" if round_no == 0 else "Доработал ответ", "done")
 
-                # 5. Real file actions from FILE / DELETE / READ blocks.
+                # 6. Real file actions from FILE / DELETE / READ blocks.
                 blocks = ("=== FILE:" in text_part) or ("=== DELETE:" in text_part)
-                if blocks:
-                    phase("apply", "Применяю файлы", "active")
-                applied = apply_blocks(self.workspace, text_part)
+                parsed = parse_blocks(text_part)
+                block_paths = list(dict.fromkeys(
+                    path for kind, path, _ in parsed if kind in ("file", "file64") and path
+                ))
+                delete_paths = list(dict.fromkeys(
+                    path for kind, path, _ in parsed if kind == "delete" and path
+                ))
+                if blocks or block_paths or delete_paths:
+                    phase("apply", "Применяю изменения файлов", "active")
+                file_items: list[dict[str, Any]] = [
+                    {"path": path, "status": "pending", "error": ""} for path in block_paths
+                ]
+                files_lock = threading.Lock()
+                files_done_flag = {"done": False}
+
+                def emit_files() -> None:
+                    if not file_items and not delete_paths:
+                        return
+                    safe_emit(
+                        {
+                            "type": "files",
+                            "files": [dict(item) for item in file_items],
+                            "deletes": list(delete_paths),
+                            "done": files_done_flag["done"],
+                        }
+                    )
+
+                def on_file_event(kind: str, path: str, message: str) -> None:
+                    with files_lock:
+                        for item in file_items:
+                            if item["path"] == path:
+                                if kind == "start":
+                                    item["status"] = "active"
+                                elif kind == "done":
+                                    item["status"] = "done"
+                                elif kind == "error":
+                                    item["status"] = "error"
+                                    item["error"] = message
+                                break
+                        emit_files()
+                    if kind == "done":
+                        with self.lock:
+                            self.changed_files.add(path)
+                    elif kind == "error":
+                        notice(f"Ошибка файла {path}: {message}")
+
+                if file_items or delete_paths:
+                    emit_files()
+                applied = apply_blocks(
+                    self.workspace, text_part, on_event=on_file_event if block_paths else None
+                )
                 files = applied["files"]
                 deleted = applied["deleted"]
                 errors = applied["errors"]
                 reads = applied["reads"]
-                if blocks or files or deleted or errors:
-                    phase("apply", "Применяю файлы", "error" if errors else "done")
+                with self.lock:
+                    for path in files:
+                        self.changed_files.add(path)
+                    for path in deleted:
+                        self.changed_files.discard(path)
+                for key in ("files", "deleted", "errors", "reads"):
+                    applied_total[key].extend(applied[key])
+                if file_items or delete_paths:
+                    files_done_flag["done"] = True
+                    for item in file_items:
+                        if item["status"] in ("pending", "active"):
+                            # apply_blocks cancelled the write: mark it honestly.
+                            if errors:
+                                item["status"] = "error"
+                                item["error"] = errors[0]
+                            else:
+                                item["status"] = "done"
+                    with files_lock:
+                        emit_files()
+                    if errors:
+                        phase("apply", f"Изменения файлов: ошибок {len(errors)}", "error")
+                    else:
+                        parts = []
+                        if files:
+                            parts.append(f"создано {len(files)}")
+                        if deleted:
+                            parts.append(f"удалено {len(deleted)}")
+                        phase("apply", "Файлы обновлены" + (f" · {', '.join(parts)}" if parts else ""), "done")
                     summary = describe_result({"files": files, "deleted": deleted, "errors": errors}) or summary
                     if summary:
                         notice(summary)
@@ -417,6 +727,7 @@ class WebState:
                     break
                 # AI asked to read files: real second round.
                 phase("read", "Читаю файлы проекта", "active")
+                phase("read", f"Прочитал файлов: {len(reads)}", "done")
                 messages.append({"role": "assistant", "content": text_part})
                 contents = "\n\n".join(f"=== {item['path']} ===\n{item['content']}" for item in reads)
                 messages.append(
@@ -432,47 +743,90 @@ class WebState:
                 full_so_far += "\n\n"
                 with self.lock:
                     assistant["content"] = full_so_far
-                emit({"type": "delta", "text": "\n\n"})
-                phase("read", "Читаю файлы проекта", "done")
+                safe_emit({"type": "delta", "text": "\n\n"})
                 active_branch = f"generate-{round_no + 2}"
-                phase(active_branch, "Генерирую дополнение", "active")
+                phase(active_branch, "Дорабатываю результат", "active")
 
             if stopped or cancel.is_set():
                 stopped = True
                 phase(active_branch, "Генерация остановлена", "stopped")
+                phase("finish", "Остановлено пользователем", "stopped")
                 with self.lock:
                     assistant["content"] = full_so_far
                     assistant["stopped"] = True
             else:
-                phase(active_branch, "Генерирую результат", "done")
+                # 7. Real result check: files exist on disk, answer is not empty.
+                phase("verify", "Проверяю результат", "active")
+                created = list(dict.fromkeys(applied_total["files"]))
+                if created:
+                    missing = []
+                    for rel in created:
+                        try:
+                            ok = self.workspace.resolve(rel).is_file()
+                        except Exception:
+                            ok = False
+                        if not ok:
+                            missing.append(rel)
+                    if missing:
+                        phase("verify", f"Проверил результат · нет файлов: {len(missing)}", "error")
+                    else:
+                        phase("verify", f"Проверил результат · файлов на диске: {len(created)}", "done")
+                else:
+                    has_text = bool((full_so_far or "").strip())
+                    phase("verify", "Проверил результат" if has_text else "Пустой ответ", "done" if has_text else "error")
+                phase("finish", "Задача завершена", "done")
             completed = True
+        except StopIteration:
+            pass
         except AIError as exc:
             error_text = str(exc)
         except Exception as exc:  # keep the chat usable after a crash
             error_text = f"Непредвиденная ошибка: {short(exc, 160)}"
         finally:
+            elapsed = time.perf_counter() - started
             with self.lock:
                 self.active_chats.discard(gen["chat_id"])
                 self.gens.pop(gen_id, None)
+                self.current_gen = None
+                if error_text:
+                    for b in branches:
+                        if b["status"] == "active":
+                            b["status"] = "error"
+                    branches.append(
+                        {"id": "error", "title": f"Ошибка: {short(error_text, 60)}", "status": "error"}
+                    )
+                elif not stopped:
+                    for b in branches:
+                        if b["status"] == "active":
+                            b["status"] = "done"
+                self.last_perf = {
+                    "tokens_per_sec": round(gen["tokens"] / elapsed, 1) if elapsed >= 0.8 and gen["tokens"] else None,
+                    "elapsed": round(elapsed, 1),
+                    "ops": done_ops(),
+                }
                 if not completed and assistant["content"] == "":
                     # Keep the history clean when nothing was generated.
                     try:
                         chat["messages"].remove(assistant)
                     except ValueError:
                         pass
-                if error_text:
-                    for b in branches:
-                        if b["status"] == "active":
-                            b["status"] = "error"
             self._save()
 
         if error_text:
-            emit({"type": "phase", "branches": [dict(b) for b in branches]})
-            emit({"type": "error", "message": error_text})
-            emit({"type": "done", "ok": False, "chat_id": gen["chat_id"]})
+            safe_emit({"type": "phase", "branches": [dict(b) for b in branches]})
+            safe_emit(
+                {
+                    "type": "done",
+                    "ok": False,
+                    "chat_id": gen["chat_id"],
+                    "stopped": stopped,
+                    "error": error_text,
+                    "stats": dict(self.last_perf),
+                }
+            )
             return
-        emit({"type": "phase", "branches": [dict(b) for b in branches]})
-        emit(
+        safe_emit({"type": "phase", "branches": [dict(b) for b in branches]})
+        safe_emit(
             {
                 "type": "done",
                 "ok": True,
@@ -480,6 +834,7 @@ class WebState:
                 "stopped": stopped,
                 "summary": summary,
                 "content": assistant["content"],
+                "stats": dict(self.last_perf),
                 "route": {
                     "provider": provider_label(route.provider),
                     "model": route.model,
@@ -621,6 +976,22 @@ class WebHandler(BaseHTTPRequestHandler):
                     self._error(f"Не удалось сохранить настройки: {short(exc, 120)}")
                     return
                 self._json({"ok": True, "model": self.state.active_model()})
+                return
+            if route == "/api/mode":
+                data = self._read_json()
+                mode = str(data.get("mode") or "").strip().lower()
+                if not self.state.set_mode(mode):
+                    self._error("Неизвестный режим.")
+                    return
+                self._json(
+                    {
+                        "ok": True,
+                        "mode": mode,
+                        "title": mode_title(mode),
+                        "icon": MODES[mode]["icon"],
+                        "panel": self.state.panel_payload(collect_system(str(self.state.workspace.root))),
+                    }
+                )
                 return
             if route == "/api/project":
                 data = self._read_json()
