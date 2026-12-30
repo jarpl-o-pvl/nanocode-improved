@@ -1,20 +1,24 @@
 """Subagents for NanoCode: delegate a task to a separate AI context.
 
 Each subagent runs an independent chat with its own system prompt and
-returns its final answer. Multiple subagents can run in parallel.
+returns its final answer. The real autonomous runner lives in
+``nanocode.agent``; the helpers below stay for simple one-shot delegation.
 """
 
 from __future__ import annotations
 
-import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
 ROLES = {
     "developer": "Ты разработчик: пишешь и правишь код.",
+    "analyst": "Ты аналитик: изучаешь проект, архитектуру и зависимости.",
     "tester": "Ты тестировщик: проверяешь программу и ищешь баги.",
+    "debugger": "Ты специалист по ошибкам: находишь причины падений и исправляешь их.",
     "reviewer": "Ты ревьюер: проверяешь качество кода и архитектуру.",
     "security": "Ты специалист по безопасности: ищешь уязвимости.",
+    "architect": "Ты архитектор: проектируешь структуру приложения и модули.",
+    "documenter": "Ты документатор: пишешь README и документацию.",
     "researcher": "Ты исследователь: ищешь информацию и документацию.",
 }
 

@@ -135,7 +135,48 @@ nanocode -w ~/projects/game         # открыть сразу папку пр�
 /gh token                                   → подключить GitHub
 ```
 
-Команды чата: `/help`, `/new`, `/chats`, `/rename`, `/del`, `/clear`, `/model`, `/settings`, `/status`, `/search`, `/build`, `/create`, `/edit`, `/ls`, `/tree`, `/read`, `/find`, `/mkdir`, `/mv`, `/rm`, `/run`, `/test`, `/pkg`, `/download`, `/gh`, `/copy`, `/exit`. Кнопка STOP, F5 или Ctrl+C останавливают ответ ИИ.
+Команды чата: `/help`, `/new`, `/chats`, `/rename`, `/del`, `/clear`, `/model`, `/settings`, `/status`, `/tools`, `/skills`, `/mcp`, `/hooks`, `/memory`, `/checkpoint`, `/diff`, `/search`, `/build`, `/create`, `/edit`, `/ls`, `/tree`, `/read`, `/find`, `/mkdir`, `/mv`, `/rm`, `/run`, `/test`, `/pkg`, `/download`, `/gh`, `/copy`, `/exit`. Кнопка STOP, F5 или Ctrl+C останавливают ответ ИИ и работу агента.
+
+## Автономный агент и инструменты
+
+Обычное сообщение в чате запускает автономного ИИ-разработчика: он сам изучает проект, составляет план, вызывает инструменты, проверяет результат, исправляет ошибки и продолжает работу до отчёта. Каждый шаг и каждый вызов инструмента — это реальная операция на диске, в терминале или в сети, а не имитация.
+
+Как ИИ вызывает инструменты: строкой `@@TOOL {"name": "имя", "args": {...}}` (несколько строк — несколько вызовов), результат приходит ему сообщением `@@RESULT ...`. Старые блоки `=== FILE: путь === ... === END FILE ===`, `=== READ: путь ===`, `=== DELETE: путь ===` тоже работают. Контекст сжимается автоматически, есть лимит шагов и времени.
+
+**Ветка Thinking (живая):** в чате и в EXECUTION LOG каждый процесс агента показан отдельной строкой со своей иконкой, подписью и анимацией (спиннер и бегущие точки у активного шага, ✓/✕ по завершении): «В размышлениях…», «Изучаю структуру проекта», «Читаю файл app.py», «Ищу в файлах: …», «Создаю файл …», «Изменяю файл …», «Удаляю файл …», «Выполняю команду: …», «Запускаю процесс: …», «Запускаю тесты», «Делаю коммит: …», «Создаю ветку …», «Создаю репозиторий …», «Отправляю файлы в GitHub …», «Отправляю в GitHub/Pull request», «Открываю в браузере …», «Нажимаю на элемент …», «Ищу в интернете: …», «Запускаю субагента …», «Запускаю субагентов параллельно», «Запоминаю в память проекта», «Применяю навык: …», «Вызываю MCP: сервер/инструмент», «Запускаю хук PreToolUse/PostToolUse/PostEdit», «Создаю контрольную точку», «Откатываю к контрольной точке …», «Обновляю план задачи» и другие.
+
+**Инструменты агента (все работают реально):**
+
+| Область | Инструменты |
+|---|---|
+| Чтение и анализ | `read_file` (частями offset/limit), `read_many`, `list_dir`, `tree`, `glob`, `grep`, `file_info`, `project_map` (языки, конфиги, точки входа, зависимости), `symbols`, `references` |
+| Код и проверки | `code_check` (синтаксис Python/JSON/TOML/JS), `import_cycles`, `unused_imports`, `duplicates`, `security_scan`, `unused_files`, `format_file` (ruff/black/prettier/gofmt/rustfmt/clang-format), `image_info`, `read_pdf` |
+| Изменение файлов | `write_file`, `write_file_base64`, `edit_file` (old → new с diff), `insert_lines`, `delete_lines`, `delete_file`, `mkdir`, `rename_path`, `copy_path` — с резервной копией и diff |
+| Терминал | `run_command` (bash, таймаут, код возврата, вывод), `start_process` (серверы в фоне), `list_processes`, `stop_process`, `run_tests` (автозапуск pytest/unittest/npm/cargo/go/make, отчёт и процент успешных) |
+| Git | `git_status`, `git_diff`, `git_log`, `git_commit`, `git_branch`, `git_checkout`, `git_branches`, `git_merge` (с подсказкой по конфликтам), `git_init`, `git_revert`, `git_show`, `git_compare` |
+| GitHub | `github_whoami`, `github_repos`, `github_create_repo`, `github_push`, `github_create_pr`, `github_get`, `github_issues`, `github_prs` |
+| Сеть и браузер | `web_search`, `web_fetch`, `browser_open`, `browser_click`, `browser_fill`, `browser_press`, `browser_text`, `browser_screenshot`, `browser_close` (Playwright, если установлен) |
+| Память и навыки | `remember` (NANOCODE.md), `recall` (память + история задач), `use_skill`, `save_skill`, `list_skills` |
+| Расширения | `mcp_list`, `mcp_call` (stdio и HTTP MCP-серверы), хуки `PreToolUse`/`PostToolUse`/`PostEdit`/`Stop`/`SessionStart`, плагины из `~/.config/nanocode/plugins/*.py` |
+| Субагенты | `subagent` (роли: developer, analyst, tester, debugger, reviewer, security, architect, documenter, researcher — свой контекст и реальные инструменты), `subagents` (параллельно) |
+| Контроль изменений | `checkpoint`, `list_checkpoints`, `rollback`; авто-контрольная точка перед каждой задачей, `/diff`, `/checkpoint rollback <id>` |
+
+**Безопасность:** опасные команды (`rm -rf /`, `sudo`, `shutdown`, скачивание и запуск скрипта curl | sh и т.п.) требуют подтверждения Y/N прямо в чате; без подтверждения агент получает отказ и ищет безопасный путь.
+
+**Headless-режим и CLI (для скриптов и других программ):**
+
+```bash
+nanocode task "добавь тесты для модуля app и исправь ошибки"   # автономный агент без интерфейса
+nanocode task "собери проект" --dir ~/proj --model openrouter:model --max-steps 40 --timeout 600
+nanocode task "установи зависимости" --allow-dangerous          # разрешить опасные команды
+nanocode mcp list | add <имя> <команда> [аргументы] | add <имя> --url <URL> | remove <имя> | call <сервер> <инструмент> '{...}'
+nanocode hooks list | add <событие> "<команда>" | remove <событие> [номер|all] | run <событие>
+nanocode skill list | show <имя> | add <имя> [текст] [--project] | install <url GitHub> [имя] | remove <имя>
+nanocode memory show | add <текст> | path
+nanocode checkpoint list | rollback <id>
+```
+
+События хуков: `SessionStart`, `PreToolUse`, `PostToolUse`, `PostEdit`, `Stop`, `SessionEnd`; в команде хука доступны `{tool}`, `{file}`, `{path}`, `{args}`, `{result}`, `{ok}`, `{root}`, `{prompt}`. Плагин — файл `.py` в `~/.config/nanocode/plugins/` или `<проект>/.nanocode/plugins/` с функцией `register(registry)`, которая добавляет свои инструменты через `registry.add(...)`. Навык — Markdown в `~/.config/nanocode/skills/` или `<проект>/.nanocode/skills/`. Память проекта — `NANOCODE.md`, история задач — `.nanocode/history.jsonl`, контрольные точки — `.nanocode/checkpoints/`.
 
 Клавиши в интерфейсе: ↑/↓ — история ввода (в однострочном поле) или выбор в подсказке команд, Tab — подставить подсказку или переключить чат/ввод, PgUp/PgDn/Home/End — прокрутка чата, Ctrl+B — скрыть или показать боковую панель, F1 — справка с поиском, Ctrl+Y — копировать последний блок кода. Клик по ответу копирует текст ответа. Клик по EXECUTION LOG открывает журнал; если есть ошибки, показываются только ошибки.
 

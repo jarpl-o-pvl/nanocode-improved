@@ -436,6 +436,48 @@ class GitHubClient:
         }
 
 
+    def list_issues(self, repo: str, *, state: str = "open", limit: int = 20) -> list[dict[str, Any]]:
+        _check_repo(repo)
+        query = urlencode({"state": state, "per_page": max(1, min(limit, 100))})
+        data = self._request("GET", f"/repos/{repo}/issues?{query}")
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict) or "pull_request" in item:
+                continue
+            user = item.get("user") if isinstance(item.get("user"), dict) else {}
+            out.append({
+                "number": item.get("number"),
+                "title": item.get("title") or "",
+                "state": item.get("state") or state,
+                "user": user.get("login") or "",
+                "url": item.get("html_url") or "",
+            })
+        return out
+
+    def list_pulls(self, repo: str, *, state: str = "open", limit: int = 20) -> list[dict[str, Any]]:
+        _check_repo(repo)
+        query = urlencode({"state": state, "per_page": max(1, min(limit, 100))})
+        data = self._request("GET", f"/repos/{repo}/pulls?{query}")
+        if not isinstance(data, list):
+            return []
+        out: list[dict[str, Any]] = []
+        for item in data:
+            if not isinstance(item, dict):
+                continue
+            head = item.get("head") if isinstance(item.get("head"), dict) else {}
+            base = item.get("base") if isinstance(item.get("base"), dict) else {}
+            out.append({
+                "number": item.get("number"),
+                "title": item.get("title") or "",
+                "state": item.get("state") or state,
+                "head": head.get("ref") or "",
+                "base": base.get("ref") or "",
+                "url": item.get("html_url") or "",
+            })
+        return out
+
     def list_workflows(self, repo: str) -> list[dict[str, Any]]:
         _check_repo(repo)
         data = self._request("GET", f"/repos/{repo}/actions/workflows")

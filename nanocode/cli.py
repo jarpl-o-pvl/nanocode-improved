@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import getpass
+import json
 import os
 import platform
 import re
@@ -195,6 +196,350 @@ def _cmd_install(args: argparse.Namespace, cfg: Config) -> int:
         con.line()
         con.warn("Операция прервана.")
         return 130
+
+
+def _cmd_task(args: argparse.Namespace, cfg: Config) -> int:
+    """Headless autonomous developer: real tools, real files, real commands."""
+    con = Console()
+    from .agent import AgentRunner
+    request = " ".join(args.request or []).strip()
+    if not request:
+        con.error('Опишите задачу: nanocode task "добавь тесты для модуля app"')
+        return 2
+    root = getattr(args, "dir", None) or os.getcwd()
+    ws = Workspace(root)
+    if getattr(args, "model", None):
+        cfg.selected_model = args.model
+    quiet = bool(getattr(args, "quiet", False))
+    pool = None
+    if not cfg.selected_model:
+        pool = create_pool(con, cfg, quiet=quiet)
+        if pool is None:
+            con.error("Нет доступных моделей ИИ.")
+            return 1
+
+    def emit(ev) -> None:
+        kind = ev[0]
+        if kind == "op":
+            if not quiet:
+                print(f"◈ {ev[4]}", flush=True)
+        elif kind == "op_done":
+            if not quiet:
+                _k, _rid, ok, text, reason = ev
+                mark = "✓" if ok else "✕"
+                extra = f" — {reason}" if (not ok and reason) else ""
+                print(f"{mark} {text}{extra}", flush=True)
+        elif kind == "delta":
+            sys.stdout.write(ev[1])
+            sys.stdout.flush()
+        elif kind == "status":
+            if not quiet:
+                print(f"• {ev[1]}", flush=True)
+
+    runner = AgentRunner(
+        cfg, pool, ws, ai_mode=cfg.ai_mode, emit=emit,
+        allow_dangerous=bool(getattr(args, "allow_dangerous", False)),
+        max_steps=int(getattr(args, "max_steps", 40) or 40),
+        max_seconds=int(getattr(args, "timeout", 900) or 900),
+    )
+    try:
+        result = runner.run(request)
+    except AIError as exc:
+        con.error(str(exc))
+        return 1
+    except KeyboardInterrupt:
+        con.warn("Остановлено пользователем.")
+        return 130
+    print()
+    changed = result.get("changed") or []
+    con.ok(f"Шагов: {result.get('steps', 0)}. Изменено файлов: {len(changed)}")
+    for path in changed[:20]:
+        con.dim(f"  {path}")
+    if result.get("stopped"):
+        return 130
+    return 0 if result.get("ok") else 1
+
+
+def _cmd_mcp(args: argparse.Namespace, _cfg: Config) -> int:
+    con = Console()
+    from . import mcp as mcp_mod
+    action = args.action
+    rest = list(args.rest or [])
+    if action == "list":
+        servers = mcp_mod.list_servers()
+        if not servers:
+            con.info("MCP-серверы не настроены. Добавить: nanocode mcp add <имя> <команда> [аргументы]")
+            return 0
+        for s in servers:
+            if isinstance(s, dict):
+                what = s.get("url") or (str(s.get("command") or "") + " " + " ".join(str(a) for a in (s.get("args") or []))).strip()
+                con.line(f"{s.get('name')}: {what}")
+        live = mcp_mod.connect_all(timeout=15)
+        con.info(f"Подключено серверов: {len(live)}")
+        for s in live:
+            tools = ", ".join(str(t.get("name")) for t in s.tools[:30]) or "нет инструментов"
+            con.dim(f"  {s.name}: {tools}")
+            s.stop()
+        return 0
+    if action == "add":
+        if not rest:
+            con.error("Использование: nanocode mcp add <имя> <команда> [аргументы] | nanocode mcp add <имя> --url <URL>")
+            return 2
+        name = rest[0]
+        try:
+            if getattr(args, "url", None):
+                spec = mcp_mod.add_server(name, url=args.url)
+            else:
+                if len(rest) < 2:
+                    con.error("Нужна команда запуска: nanocode mcp add <имя> <команда> [аргументы]")
+                    return 2
+                env: dict[str, str] = {}
+                for item in getattr(args, "env", None) or []:
+                    if "=" in item:
+                        key, value = item.split("=", 1)
+                        env[key] = value
+                spec = mcp_mod.add_server(name, rest[1], rest[2:], env=env or None)
+        except ValueError as exc:
+            con.error(str(exc))
+            return 2
+        con.ok(f"MCP-сервер сохранён: {spec.get('name')}")
+        return 0
+    if action == "remove":
+        if not rest:
+            con.error("Использование: nanocode mcp remove <имя>")
+            return 2
+        removed = mcp_mod.remove_server(rest[0])
+        if removed:
+            con.ok("MCP-сервер удалён.")
+            return 0
+        con.warn("MCP-сервер не найден.")
+        return 1
+    if action == "call":
+        if len(rest) < 2:
+            con.error('Использование: nanocode mcp call <сервер> <инструмент> [json-аргументы]')
+            return 2
+        arguments: dict = {}
+        if len(rest) > 2:
+            try:
+                arguments = json.loads(" ".join(rest[2:]))
+            except ValueError:
+                con.error('Аргументы должны быть JSON-объектом, например \'{"query": "x"}\'')
+                return 2
+        servers = mcp_mod.connect_all(timeout=20)
+        try:
+            target = next((s for s in servers if s.name == rest[0]), None)
+            if target is None:
+                con.error(f"Сервер не найден или не подключился: {rest[0]}. Доступные: {', '.join(s.name for s in servers) or 'нет'}")
+                return 1
+            result = target.call_tool(rest[1], arguments)
+            if isinstance(result, dict) and result.get("error"):
+                con.error(f"MCP: {result['error']}")
+                return 1
+            content = result.get("content") if isinstance(result, dict) else result
+            if isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        print(part.get("text", ""))
+            else:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        finally:
+            for s in servers:
+                s.stop()
+    return 0
+
+
+def _cmd_hooks(args: argparse.Namespace, _cfg: Config) -> int:
+    con = Console()
+    from . import hooks as hooks_mod
+    action = args.action
+    rest = list(args.rest or [])
+    if action == "list":
+        data = hooks_mod.load_hooks()
+        lines = []
+        for event in hooks_mod.EVENTS:
+            for i, entry in enumerate(data.get(event) or []):
+                if isinstance(entry, dict) and entry.get("command"):
+                    lines.append(f"{event}[{i}]: {entry['command']}")
+        if not lines:
+            con.info("Хуки не настроены.")
+            return 0
+        for line in lines:
+            con.line(line)
+        return 0
+    if action == "add":
+        if len(rest) < 2:
+            con.error('Использование: nanocode hooks add <событие> "<команда>"')
+            return 2
+        event = rest[0]
+        command = " ".join(rest[1:])
+        if event not in hooks_mod.EVENTS:
+            con.error(f"Событие должно быть одним из: {', '.join(hooks_mod.EVENTS)}")
+            return 2
+        hooks_mod.add_hook(event, command)
+        con.ok(f"Хук добавлен: {event} → {command}")
+        return 0
+    if action == "remove":
+        if not rest:
+            con.error("Использование: nanocode hooks remove <событие> [номер|all]")
+            return 2
+        event = rest[0]
+        if len(rest) > 1 and rest[1].isdigit():
+            removed = hooks_mod.remove_hook(event, int(rest[1]))
+        elif len(rest) > 1 and rest[1] == "all":
+            removed = hooks_mod.remove_hook(event)
+        elif len(rest) == 1:
+            removed = len(hooks_mod.load_hooks().get(event) or [])
+            hooks_mod.delete_hook(event)
+        else:
+            removed = 0
+        if removed:
+            con.ok(f"Удалено хуков: {removed}")
+            return 0
+        con.warn("Хуки не найдены.")
+        return 1
+    if action == "run":
+        if not rest:
+            con.error("Использование: nanocode hooks run <событие>")
+            return 2
+        results = hooks_mod.run_hooks(rest[0], cwd=os.getcwd())
+        if not results:
+            con.info("Для этого события хуков нет.")
+            return 0
+        for item in results:
+            con.line(f"[{'ok' if item['ok'] else 'ошибка'}] {item['command']}")
+            if item["output"]:
+                con.dim(item["output"][:500])
+        return 0
+    return 0
+
+
+def _cmd_skill(args: argparse.Namespace, _cfg: Config) -> int:
+    con = Console()
+    from . import skills as skills_mod
+    action = args.action
+    rest = list(args.rest or [])
+    root = getattr(args, "dir", None) or os.getcwd()
+    if action == "list":
+        items = skills_mod.list_skills(root)
+        if not items:
+            con.info("Навыков нет.")
+            return 0
+        for s in items:
+            con.line(f"{s['name']} [{s['scope']}]: {s['description']}")
+        return 0
+    if action == "show":
+        if not rest:
+            con.error("Использование: nanocode skill show <имя>")
+            return 2
+        content = skills_mod.get_skill(rest[0], root)
+        if content is None:
+            con.error("Навык не найден.")
+            return 1
+        print(content)
+        return 0
+    if action == "add":
+        if not rest:
+            con.error("Использование: nanocode skill add <имя> [--project] (текст аргументом или через stdin)")
+            return 2
+        scope = "project" if "--project" in rest else "global"
+        parts = [p for p in rest if p != "--project"]
+        name = parts[0]
+        text = " ".join(parts[1:]).strip()
+        if not text and not sys.stdin.isatty():
+            text = sys.stdin.read().strip()
+        if not text:
+            con.error("Нет текста навыка: передайте его аргументом или через stdin.")
+            return 2
+        try:
+            target = skills_mod.save_skill(name, text, workspace_root=root, scope=scope)
+        except ValueError as exc:
+            con.error(str(exc))
+            return 2
+        con.ok(f"Навык сохранён: {target}")
+        return 0
+    if action == "install":
+        if not rest:
+            con.error("Использование: nanocode skill install <url GitHub или raw> [имя] [--project]")
+            return 2
+        scope = "project" if "--project" in rest else "global"
+        parts = [p for p in rest if p != "--project"]
+        url = parts[0]
+        name = parts[1] if len(parts) > 1 else ""
+        try:
+            target = skills_mod.install_skill_from_url(url, name=name, workspace_root=root, scope=scope)
+        except Exception as exc:  # noqa: BLE001
+            con.error(f"Не удалось скачать навык: {exc}")
+            return 1
+        con.ok(f"Навык установлен: {target}")
+        return 0
+    if action == "remove":
+        if not rest:
+            con.error("Использование: nanocode skill remove <имя>")
+            return 2
+        removed = skills_mod.delete_skill(rest[0], root)
+        if removed:
+            con.ok(f"Удалено навыков: {removed}")
+            return 0
+        con.warn("Навык не найден.")
+        return 1
+    return 0
+
+
+def _cmd_memory(args: argparse.Namespace, _cfg: Config) -> int:
+    con = Console()
+    from . import memory as memory_mod
+    action = args.action
+    rest = list(args.rest or [])
+    root = getattr(args, "dir", None) or os.getcwd()
+    if action == "show":
+        text = memory_mod.load_memory(root).strip()
+        if not text:
+            con.info("Память проекта пуста.")
+            return 0
+        print(text)
+        return 0
+    if action == "add":
+        text = " ".join(rest).strip()
+        if not text and not sys.stdin.isatty():
+            text = sys.stdin.read().strip()
+        if not text:
+            con.error("Использование: nanocode memory add <текст>")
+            return 2
+        target = memory_mod.append_memory(root, text)
+        con.ok(f"Записано в {target}")
+        return 0
+    if action == "path":
+        for path in memory_mod.memory_paths(root):
+            con.line(str(path))
+        return 0
+    return 0
+
+
+def _cmd_checkpoint(args: argparse.Namespace, _cfg: Config) -> int:
+    con = Console()
+    from . import tools as tools_mod
+    root = Path(getattr(args, "dir", None) or os.getcwd())
+    rest = list(args.rest or [])
+    if args.action == "list":
+        rows = tools_mod.list_checkpoints(root)
+        if not rows:
+            con.info("Контрольных точек нет.")
+            return 0
+        for m in rows[-30:]:
+            con.line(f"{m.get('id')} · {m.get('created_at', '')} · {m.get('label', '')} · файлов {len(m.get('files') or {})}")
+        return 0
+    if args.action == "rollback":
+        if not rest:
+            con.error("Использование: nanocode checkpoint rollback <id>")
+            return 2
+        try:
+            con.ok(tools_mod.rollback_checkpoint(root, rest[0]))
+        except tools_mod.ToolError as exc:
+            con.error(str(exc))
+            return 1
+        return 0
+    return 0
 
 
 def _cmd_agents(_args: argparse.Namespace) -> int:
@@ -1084,6 +1429,40 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("repl", help="старый однострочный интерфейс").add_argument(
         "workspace", nargs="?", help="рабочая папка"
     )
+    task = sub.add_parser("task", aliases=["auto"], help="автономный ИИ-разработчик: выполнить задачу реальными инструментами (headless)")
+    task.add_argument("request", nargs="*", help="что сделать обычными словами")
+    task.add_argument("-d", "--dir", help="папка проекта (по умолчанию текущая)")
+    task.add_argument("--model", help="модель: provider:model")
+    task.add_argument("--max-steps", type=int, default=40, help="лимит шагов агента")
+    task.add_argument("--timeout", type=int, default=900, help="лимит времени в секундах")
+    task.add_argument("--yes", "-y", "--allow-dangerous", dest="allow_dangerous", action="store_true", help="разрешить опасные команды без подтверждения")
+    task.add_argument("--quiet", action="store_true", help="не печатать дерево действий")
+
+    mcp = sub.add_parser("mcp", help="MCP-серверы: list, add, remove, call")
+    mcp.add_argument("action", choices=["list", "add", "remove", "call"])
+    mcp.add_argument("rest", nargs="*")
+    mcp.add_argument("--url", help="URL удалённого MCP-сервера (для add)")
+    mcp.add_argument("--env", action="append", default=[], help="переменная окружения K=V (для add)")
+
+    hooks = sub.add_parser("hooks", help="хуки автоматизации: list, add, remove, run")
+    hooks.add_argument("action", choices=["list", "add", "remove", "run"])
+    hooks.add_argument("rest", nargs="*")
+
+    skill = sub.add_parser("skill", aliases=["skills"], help="навыки (Skills): list, show, add, install, remove")
+    skill.add_argument("action", choices=["list", "show", "add", "install", "remove"])
+    skill.add_argument("rest", nargs="*")
+    skill.add_argument("-d", "--dir", help="папка проекта")
+
+    memory = sub.add_parser("memory", help="память проекта NANOCODE.md: show, add, path")
+    memory.add_argument("action", choices=["show", "add", "path"])
+    memory.add_argument("rest", nargs="*")
+    memory.add_argument("-d", "--dir", help="папка проекта")
+
+    checkpoint = sub.add_parser("checkpoint", aliases=["checkpoints"], help="контрольные точки: list, rollback")
+    checkpoint.add_argument("action", choices=["list", "rollback"])
+    checkpoint.add_argument("rest", nargs="*")
+    checkpoint.add_argument("-d", "--dir", help="папка проекта")
+
     sub.add_parser("agents", help="показать 10 ИИ и 100 агентов")
     sub.add_parser("providers", aliases=["models"], help="показать бесплатные ИИ-модели и настройку")
     sub.add_parser("setup", help="подключить бесплатный ключ OpenRouter")
@@ -1159,6 +1538,18 @@ def main(argv: list[str] | None = None) -> int:
             return _cmd_key(args, cfg)
         if args.command in ("github", "gh"):
             return _cmd_github(args, cfg)
+        if args.command in ("task", "auto"):
+            return _cmd_task(args, cfg)
+        if args.command == "mcp":
+            return _cmd_mcp(args, cfg)
+        if args.command == "hooks":
+            return _cmd_hooks(args, cfg)
+        if args.command in ("skill", "skills"):
+            return _cmd_skill(args, cfg)
+        if args.command == "memory":
+            return _cmd_memory(args, cfg)
+        if args.command in ("checkpoint", "checkpoints"):
+            return _cmd_checkpoint(args, cfg)
         if args.command == "agents":
             return _cmd_agents(args)
         if args.command in ("providers", "models"):

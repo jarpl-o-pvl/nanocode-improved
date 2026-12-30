@@ -33,36 +33,19 @@ from .websearch import SearchError, search_web_checked
 WEB_DIR = Path(__file__).resolve().parent / "web"
 
 TOOLS: list[dict[str, str]] = [
-    {
-        "name": "Обзор файлов",
-        "desc": "Просмотр папок на диске и выбор папки проекта",
-        "status": "ready",
-    },
-    {
-        "name": "Системный монитор",
-        "desc": "Реальные показатели CPU, RAM и диска в реальном времени",
-        "status": "ready",
-    },
-    {
-        "name": "Файлы через ИИ",
-        "desc": "Создание, изменение и удаление файлов в папке проекта",
-        "status": "ready",
-    },
-    {
-        "name": "Чтение файлов ИИ",
-        "desc": "Запрос содержимого файлов проекта блоками READ",
-        "status": "ready",
-    },
-    {
-        "name": "Веб-поиск",
-        "desc": "Поиск в интернете командой /search <запрос>",
-        "status": "ready",
-    },
-    {
-        "name": "История чатов",
-        "desc": "Сохранение и загрузка переписки в chats.json",
-        "status": "ready",
-    },
+    {"name": "Обзор файлов", "desc": "Просмотр папок на диске и выбор папки проекта", "status": "ready"},
+    {"name": "Системный монитор", "desc": "Реальные показатели CPU, RAM и диска в реальном времени", "status": "ready"},
+    {"name": "Чтение и анализ кода", "desc": "read_file частями, read_many, tree, glob, grep, symbols, project_map", "status": "ready"},
+    {"name": "Файлы через ИИ", "desc": "write_file, edit_file, insert_lines, delete_lines, rename, copy, mkdir, delete + diff и резервные копии", "status": "ready"},
+    {"name": "Терминал", "desc": "run_command, start_process, list_processes, stop_process; опасные команды — с подтверждением", "status": "ready"},
+    {"name": "Тесты и проверка", "desc": "run_tests (отчёт и процент успешных), code_check, security_scan, дубликаты, циклы импортов", "status": "ready"},
+    {"name": "Git и GitHub", "desc": "status, diff, log, commit, ветки, слияние, revert, PR, issues, push", "status": "ready"},
+    {"name": "Субагенты", "desc": "Отдельные агенты (разработчик, тестировщик, аудитор, архитектор…) с реальными инструментами", "status": "ready"},
+    {"name": "Память и навыки", "desc": "NANOCODE.md, история задач, Skills из проекта и GitHub", "status": "ready"},
+    {"name": "MCP, хуки, плагины", "desc": "MCP-серверы (stdio и HTTP), события PreToolUse/PostToolUse/PostEdit, свои инструменты", "status": "ready"},
+    {"name": "Веб и браузер", "desc": "web_search, web_fetch, браузер Playwright: клики, формы, скриншоты", "status": "ready"},
+    {"name": "Контрольные точки", "desc": "Снимки проекта и откат изменений задачи (/checkpoint, /diff)", "status": "ready"},
+    {"name": "История чатов", "desc": "Сохранение и загрузка переписки в chats.json", "status": "ready"},
 ]
 
 

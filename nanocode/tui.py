@@ -250,10 +250,13 @@ SYSTEM_PROMPT = """
 Ты — NanoCode, ИИ-помощник и разработчик в терминале.
 Отвечай на языке пользователя, кратко и по делу. Используй Markdown и блоки кода ```.
 У тебя есть доступ к папке проекта: можно читать, создавать, изменять и удалять файлы.
-Правила работы с файлами описаны ниже. Если пользователь просит создать игру, сайт,
-скрипт или программу обычными словами — создай все нужные файлы сам блоками FILE.
-Команды инструментов: /read, /ls, /find, /build, /create, /edit, /mv, /rm, /run, /test,
-/search, /pkg, /gh. Не утверждай, что выполнил действие, если его не было.
+Правила работы с файлами и инструментами описаны ниже. Если пользователь просит создать игру,
+сайт, скрипт или программу обычными словами — создай все нужные файлы сам.
+Ты автономный агент: инструменты вызываются строкой @@TOOL {"name":"имя","args":{...}}
+(или блоками === FILE: путь === ... === END FILE ===). Реально читай файлы, запускай команды,
+тестируй, исправляй ошибки и проверяй результат. Не утверждай, что выполнил действие, если его не было.
+Команды пользователя: /tools, /read, /ls, /find, /build, /create, /edit, /mv, /rm, /run, /test,
+/search, /pkg, /gh, /skills, /mcp, /hooks, /memory, /checkpoint, /diff.
 """
 
 DANGEROUS = (
@@ -312,6 +315,13 @@ COMMANDS: tuple[tuple[str, str], ...] = (
     ("/copy", "скопировать последний блок кода"),
     ("/files", "список файлов проекта"),
     ("/status", "модель и подключение"),
+    ("/tools", "инструменты агента: файлы, терминал, git, тесты, сеть"),
+    ("/skills", "навыки (Skills): список; /skills <имя> — показать"),
+    ("/mcp", "MCP-серверы и их инструменты"),
+    ("/hooks", "хуки автоматизации"),
+    ("/memory", "память проекта NANOCODE.md; /memory add <текст>"),
+    ("/checkpoint", "контрольные точки; /checkpoint rollback <id>"),
+    ("/diff", "изменения файлов (git diff)"),
     ("/exit", "выйти из NanoCode"),
 )
 
@@ -807,6 +817,9 @@ class NanoTUI:
         self.ai_mode = self.cfg.ai_mode if self.cfg.ai_mode in MODES else "faster"
         self._turn_files = False
         self._last_files: dict | None = None
+        self.allow_dangerous = False
+        self.agent_max_steps = 30
+        self.agent_max_seconds = 900
         self._mode_switch: str | None = None
         self._modal_clicks: list[tuple[int, int, int, int, str]] = []
         self.chat_scroll = 0
@@ -893,8 +906,11 @@ class NanoTUI:
         return msg
 
     # -------------------------------------------------------------- log/ops
-    def _op(self, text: str) -> int:
-        self.ops.append({"text": text, "status": "●", "start": time.perf_counter(), "elapsed": None})
+    def _op(self, text: str, *, kind: str = "", icon: str = "") -> int:
+        self.ops.append({
+            "text": text, "status": "●", "start": time.perf_counter(),
+            "elapsed": None, "kind": kind, "icon": icon,
+        })
         idx = len(self.ops) - 1
         self.current_op = idx
         return idx
@@ -1221,7 +1237,7 @@ class NanoTUI:
         assistant = self._add_message("assistant", "", save=False)
         threading.Thread(target=self._answer_worker, args=(question, web, op_analysis, assistant), daemon=True).start()
 
-    def _answer_worker(self, question: str, web: bool, op_analysis: int, assistant: dict) -> None:
+    def _legacy_answer_worker(self, question: str, web: bool, op_analysis: int, assistant: dict) -> None:
         q = self.q
         cancel = self.cancel
         assert cancel is not None
@@ -1361,6 +1377,135 @@ class NanoTUI:
             q.put(("error", assistant, str(exc)))
         except Exception as exc:  # never leave the chat busy after a crash
             self._op_fail(op_gen)
+            q.put(("error", assistant, f"Непредвиденная ошибка: {short(exc, 160)}"))
+
+    def _finalize_files_card(self) -> None:
+        """Close the open file card when the agent run ends."""
+        msg = getattr(self, "_last_files", None)
+        if msg is None or msg.get("done"):
+            return
+        msg["done"] = True
+        for item in msg.get("files") or []:
+            item["done"] = True
+        items = msg.get("files") or []
+        has_created = any((item.get("action") or "created") in ("created", "renamed") for item in items)
+        has_edited = any(item.get("action") == "edited" for item in items)
+        if msg.get("errors"):
+            msg["title"] = "Files changed" if has_edited and not has_created else "Files created"
+        else:
+            msg["title"] = "Files changed" if has_edited and not has_created else "Files created"
+        self._last_files = None
+        self._turn_files = True
+        self.dirty_chat = True
+
+    def _answer_worker(self, question: str, web: bool, op_analysis: int, assistant: dict) -> None:
+        """Autonomous agent run: real tools, live Thinking tree, stop by cancel."""
+        q = self.q
+        cancel = self.cancel
+        assert cancel is not None
+        op_gen: int | None = None
+        try:
+            self._op_done(op_analysis, "✓", "Анализ запроса")
+            history = []
+            for m in self.chat["messages"][:-1]:
+                if m.get("error"):
+                    continue
+                if m.get("role") in ("user", "assistant") and m.get("content"):
+                    history.append({"role": m["role"], "content": m["content"]})
+            web_context = ""
+            if web or self.mode == "Поиск":
+                op = self._op("Поиск в интернете", kind="web", icon="⊕")
+                q.put(("op_live", op, f"Поиск: {question[:60]}"))
+                try:
+                    results = search_web_checked(
+                        question, max_results=5, provider=self.cfg.search_provider,
+                        timeout=self.cfg.search_timeout,
+                    )
+                    self._op_done(op, "✓", f"Поиск в интернете: источников {len(results)}")
+                    if results:
+                        ctx = "\n".join(f"- {r['title']}: {r['snippet']} ({r['url']})" for r in results)
+                        web_context = "Результаты веб-поиска:\n" + ctx
+                        lines = [f"Найдено источников: {len(results)}"]
+                        lines += [f"{i}. {r['title']}\n   {r['url']}" for i, r in enumerate(results, 1)]
+                        q.put(("search_note", "\n".join(lines)))
+                    else:
+                        web_context = "Веб-поиск не дал результатов."
+                except SearchError as exc:
+                    self._op_done(op, "✕", f"Поиск в интернете — {short(str(exc), 60)}")
+                    web_context = f"Веб-поиск недоступен: {exc}."
+            if cancel.is_set():
+                self._finalize_files_card()
+                q.put(("done", assistant, "", True))
+                return
+            if not self.cfg.selected_model:
+                deadline = time.time() + 6.0
+                while self.pool is None and time.time() < deadline and not cancel.is_set():
+                    time.sleep(0.1)
+                if self.pool is None:
+                    raise AIError("Нет доступных моделей ИИ. Проверьте сеть или задайте модель в настройках.")
+
+            from .agent import AgentRunner
+
+            rid_map: dict[str, int] = {}
+            lock = threading.Lock()
+
+            def approve(cmd: str, reason: str) -> bool:
+                req = {"event": threading.Event(), "result": False}
+                q.put(("ask_confirm", cmd, reason, req))
+                while not req["event"].wait(0.2):
+                    if cancel.is_set():
+                        return False
+                return bool(req["result"])
+
+            def emit(event) -> None:
+                kind = event[0]
+                if kind == "op":
+                    _, rid, okind, icon, text = event
+                    with lock:
+                        idx = self._op(text, kind=okind, icon=icon)
+                        rid_map[rid] = idx
+                elif kind == "op_done":
+                    _, rid, ok, text, reason = event
+                    with lock:
+                        idx = rid_map.pop(rid, None)
+                    label = text or ""
+                    if not ok and reason:
+                        label = f"{label} — {reason}" if label else reason
+                    self._op_done(idx, "✓" if ok else "✕", label or None)
+                elif kind == "delta":
+                    q.put(("delta", assistant, event[1]))
+                elif kind == "file":
+                    q.put(("file_new", event[1], event[2] if len(event) > 2 else "created"))
+                elif kind == "file_done":
+                    err = event[2] if len(event) > 2 else ""
+                    if err:
+                        q.put(("file_error", event[1], err))
+                    else:
+                        q.put(("file_created", event[1]))
+                elif kind == "status":
+                    q.put(("notice", event[1]))
+
+            runner = AgentRunner(
+                self.cfg, self.pool, self.workspace,
+                ai_mode=getattr(self, "ai_mode", "faster"), history=history,
+                cancel=cancel, emit=emit, approve=approve,
+                allow_dangerous=bool(getattr(self, "allow_dangerous", False)),
+                web_context=web_context,
+                max_steps=int(getattr(self, "agent_max_steps", 30)),
+                max_seconds=int(getattr(self, "agent_max_seconds", 900)),
+            )
+            result = runner.run(question)
+            if self.busy_start:
+                self._last_elapsed = time.perf_counter() - self.busy_start
+            self._finalize_files_card()
+            q.put(("done", assistant, result.get("text") or "", bool(result.get("stopped"))))
+        except AIError as exc:
+            self._op_fail(op_gen)
+            self._finalize_files_card()
+            q.put(("error", assistant, str(exc)))
+        except Exception as exc:  # never leave the chat busy after a crash
+            self._op_fail(op_gen)
+            self._finalize_files_card()
             q.put(("error", assistant, f"Непредвиденная ошибка: {short(exc, 160)}"))
 
     @staticmethod
@@ -1528,6 +1673,92 @@ class NanoTUI:
         if cmd in ("/gh", "/github"):
             self._cmd_github(arg)
             return
+        if cmd == "/tools":
+            from .tools import build_registry
+            reg = build_registry(include_subagents=True, include_plugins=True)
+            lines = [f"  {spec.icon} {spec.name}{(' ' + spec.args_example) if spec.args_example else ''} — {spec.description}" for spec in reg.specs()]
+            self._add_message("assistant", f"Инструменты агента ({len(lines)}):\n```\n" + "\n".join(lines) + "\n```")
+            return
+        if cmd == "/skills":
+            from .skills import list_skills, get_skill
+            if arg:
+                content = get_skill(arg, self.workspace.root)
+                if content is None:
+                    self._add_message("assistant", f"Навык «{arg}» не найден.")
+                else:
+                    self._add_message("assistant", f"Навык «{arg}»:\n```\n" + content[:6000] + "\n```")
+                return
+            skills = list_skills(self.workspace.root)
+            if not skills:
+                self._add_message("assistant", "Навыков нет. Создать: `nanocode skill add <имя>`, установить: `nanocode skill install <url GitHub>`.")
+                return
+            lines = [f"  {s['name']} [{s['scope']}]: {s['description']}" for s in skills]
+            self._add_message("assistant", "Навыки (/skills <имя> — показать):\n```\n" + "\n".join(lines) + "\n```")
+            return
+        if cmd == "/mcp":
+            from .mcp import list_servers
+            servers_cfg = list_servers()
+            if not servers_cfg:
+                self._add_message("assistant", "MCP-серверы не настроены. Добавить: `nanocode mcp add <имя> <команда> [аргументы]` или `nanocode mcp add <имя> --url <URL>`. Инструменты появятся у агента автоматически.")
+                return
+            lines = []
+            for s in servers_cfg:
+                if isinstance(s, dict):
+                    what = s.get("url") or (str(s.get("command") or "") + " " + " ".join(str(a) for a in (s.get("args") or []))).strip()
+                    lines.append(f"  {s.get('name')}: {what} (удалить: nanocode mcp remove {s.get('name')})")
+            self._add_message("assistant", "MCP-серверы:\n```\n" + "\n".join(lines) + "\n```")
+            return
+        if cmd == "/hooks":
+            from .hooks import load_hooks, EVENTS
+            data = load_hooks()
+            lines = []
+            for event in EVENTS:
+                for i, entry in enumerate(data.get(event) or []):
+                    if isinstance(entry, dict) and entry.get("command"):
+                        lines.append(f"  {event}[{i}]: {entry['command']}")
+            text = "\n".join(lines) if lines else 'Хуки не настроены. Добавить: `nanocode hooks add <событие> "<команда>"`.'
+            self._add_message("assistant", "Хуки (события: " + ", ".join(EVENTS) + "):\n```\n" + text + "\n```")
+            return
+        if cmd == "/memory":
+            from .memory import load_memory, append_memory
+            low = arg.lower()
+            if low.startswith(("add ", "добавь ")):
+                text = arg.split(" ", 1)[1].strip()
+                try:
+                    target = append_memory(self.workspace.root, text)
+                    self._add_message("assistant", f"Записано в память проекта: `{target.name}`")
+                except Exception as exc:
+                    self._add_message("assistant", f"Ошибка: {exc}")
+                return
+            text = load_memory(self.workspace.root).strip()
+            if not text:
+                self._add_message("assistant", "Память проекта пуста. Добавить: `/memory add <текст>` (файл NANOCODE.md).")
+                return
+            self._add_message("assistant", "Память проекта:\n```\n" + text[:6000] + "\n```")
+            return
+        if cmd == "/checkpoint":
+            from .tools import list_checkpoints
+            parts = arg.split(maxsplit=1)
+            if parts and parts[0].lower() in ("rollback", "откат") and len(parts) > 1:
+                cid = parts[1].strip()
+                self.modal = {"type": "confirm", "title": "Откатить изменения?", "text": f"Контрольная точка: {cid}\nФайлы будут восстановлены из снимка.",
+                              "action": "rollback", "arg": cid}
+                return
+            rows = list_checkpoints(self.workspace.root)
+            if not rows:
+                self._add_message("assistant", "Контрольных точек нет. Агент создаёт их сам перед изменениями и командой checkpoint.")
+                return
+            lines = [f"  {m.get('id')} · {m.get('created_at', '')} · {m.get('label', '')} · файлов {len(m.get('files') or {})}" for m in rows[-25:]]
+            self._add_message("assistant", "Контрольные точки (откат: `/checkpoint rollback <id>`):\n```\n" + "\n".join(lines) + "\n```")
+            return
+        if cmd == "/diff":
+            try:
+                proc = subprocess.run(["git", "diff", "HEAD", "--stat"], cwd=str(self.workspace.root), capture_output=True, text=True, timeout=15)
+                out = ((proc.stdout or "") + (proc.stderr or "")).strip()
+            except Exception as exc:  # noqa: BLE001
+                out = str(exc)
+            self._add_message("assistant", "Изменения (git diff --stat):\n```\n" + (out or "Изменений нет или папка не git-репозиторий.") + "\n```")
+            return
         self._set_status(f"Неизвестная команда {cmd}. Введите /help")
 
     def _cmd_ls(self, arg: str) -> None:
@@ -1587,6 +1818,14 @@ class NanoTUI:
         self.modal = {"type": "confirm", "title": "Удалить файл?", "text": f"Файл: {arg}\nДействие нельзя отменить.",
                       "action": "rm", "arg": arg}
         self._set_status("Нужно подтверждение")
+
+    def _rollback_worker(self, cid: str) -> None:
+        from .tools import rollback_checkpoint
+        try:
+            result = rollback_checkpoint(self.workspace.root, cid)
+            self.q.put(("files_note", result))
+        except Exception as exc:  # noqa: BLE001
+            self.q.put(("files_note", f"Ошибка отката: {exc}"))
 
     def _exec_rm(self, arg: str) -> None:
         try:
@@ -2225,6 +2464,7 @@ class NanoTUI:
                 self._note_new_content()
             elif kind == "done":
                 _k, msg, text, stopped = event
+                self._finalize_files_card()
                 if text and not msg["content"]:
                     msg["content"] = text
                 if stopped and msg["content"]:
@@ -2251,6 +2491,7 @@ class NanoTUI:
                 self._save()
             elif kind == "error":
                 _k, msg, err = event
+                self._finalize_files_card()
                 # Keep the error visible in the chat, not only in the status line.
                 if msg["content"]:
                     msg["content"] = (msg["content"] + f"\n\n**Ошибка:** {err}").strip()
@@ -2274,6 +2515,37 @@ class NanoTUI:
             elif kind == "files_note":
                 self._add_message("assistant", event[1])
                 self._set_status(event[1].splitlines()[0], 6)
+            elif kind == "file_new":
+                path = event[1]
+                action = event[2] if len(event) > 2 else "created"
+                msg = getattr(self, "_last_files", None)
+                if msg is None or msg.get("done"):
+                    msg = {
+                        "role": "files",
+                        "title": "Creating files" if action == "created" else "Changing files",
+                        "files": [],
+                        "done": False,
+                        "errors": [],
+                        "time": time.time(),
+                    }
+                    self.chat["messages"].append(msg)
+                    self._last_files = msg
+                if not any(item.get("path") == path for item in msg["files"]):
+                    msg["files"].append({"path": path, "done": False, "error": "", "action": action})
+                self._turn_files = True
+                self._changed_files.add(path)
+                self.dirty_chat = True
+                self._note_new_content()
+            elif kind == "ask_confirm":
+                _, cmd, reason, req = event
+                self.modal = {
+                    "type": "confirm",
+                    "title": "Подтвердить действие ИИ?",
+                    "text": f"{reason}:\n{cmd}",
+                    "action": "agent_confirm",
+                    "arg": req,
+                }
+                self._set_status("Агент ждёт подтверждения действия", 30)
             elif kind == "files_begin":
                 paths = list(event[1])
                 msg = {
@@ -2671,8 +2943,18 @@ class NanoTUI:
                     self._pkg_run("system", arg)
                 elif action == "gh_push":
                     self._start_gh_worker("push", arg)
+                elif action == "agent_confirm" and isinstance(arg, dict):
+                    arg["result"] = True
+                    arg["event"].set()
+                elif action == "rollback":
+                    threading.Thread(target=self._rollback_worker, args=(arg,), daemon=True).start()
             elif isinstance(ch, str) and ch in ("\x1b", "q", "n", "н", "\r", "\n"):
+                action = modal.get("action")
+                arg = modal.get("arg")
                 self.modal = None
+                if action == "agent_confirm" and isinstance(arg, dict):
+                    arg["result"] = False
+                    arg["event"].set()
                 self._set_status("Отменено")
             elif isinstance(ch, int) and ch == curses.KEY_MOUSE:
                 self._mouse_modal_simple()
@@ -2900,6 +3182,10 @@ class NanoTUI:
             self._picker_click(x, y)
             return
         if self.modal and self.modal.get("type") == "confirm":
+            arg = self.modal.get("arg")
+            if self.modal.get("action") == "agent_confirm" and isinstance(arg, dict):
+                arg["result"] = False
+                arg["event"].set()
             self.modal = None
             return
         for y0, y1, x0, x1, action in getattr(self, "_modal_clicks", []):
@@ -3410,11 +3696,13 @@ class NanoTUI:
         for i in range(min(log_h - 1, len(ops))):
             op = ops[i]
             status = op["status"]
-            if status == "●" and self._frame % 2:
-                status = SPINNER[self._frame % len(SPINNER)]
+            if status == "●":
+                status = SPINNER[(self._frame + i) % len(SPINNER)]
             elapsed = op.get("elapsed")
             el = f"{elapsed:5.1f}s" if elapsed is not None else ""
-            text = cell_slice(op["text"], 0, max(8, w - 16 - len(el)))
+            icon = str(op.get("icon") or "")
+            shown_text = f"{icon} {op['text']}" if icon else op["text"]
+            text = cell_slice(shown_text, 0, max(8, w - 16 - len(el)))
             style = "ok" if op["status"] == "✓" else ("err" if op["status"] == "✕" else "warn")
             self._put(y + 1 + i, 1, f"{status} {text}", self._attr(style))
             self._put(y + 1 + i, max(1, w - len(el) - 3), el, self._attr("dim"))
@@ -3550,7 +3838,12 @@ class NanoTUI:
             return self._display
         out: list[tuple[str, str]] = []
         spans: list[tuple[int, int, int]] = []
-        for mi, msg in enumerate(self.chat["messages"]):
+        messages = self.chat["messages"]
+        last_assistant = -1
+        for _i, _m in enumerate(messages):
+            if _m.get("role") == "assistant":
+                last_assistant = _i
+        for mi, msg in enumerate(messages):
             start_line = len(out)
             role = msg.get("role")
             content = msg.get("content", "")
@@ -3571,29 +3864,30 @@ class NanoTUI:
                 out.extend(self._files_lines(msg))
             elif role == "assistant":
                 out.append((f"◈ NanoCode · {stamp}" if stamp else "◈ NanoCode", "accent"))
-                if not content.strip():
-                    if self.busy and not (self._turn_files and self.chat["messages"]
-                                          and self.chat["messages"][-1].get("role") == "files"):
-                        out.extend(self._thinking_lines())
-                    else:
-                        out.append(("  ", "fg"))
-                    spans.append((start_line, len(out) - 1, mi))
-                    continue
-                out.extend(self._markdown_lines(content, max(10, width - 2)))
-                out.append(("", "fg"))
+                has_content = bool(content.strip())
+                if has_content:
+                    out.extend(self._markdown_lines(content, max(10, width - 2)))
+                # Live Thinking tree: every AI process (thinking, read, write,
+                # command, test, git, github, subagent...) stays visible while
+                # the agent is busy, even when text has already streamed.
+                if self.busy and mi == last_assistant:
+                    out.extend(self._thinking_lines())
+                    out.append(("", "fg"))
+                elif not has_content:
+                    out.append(("  ", "fg"))
+                else:
+                    out.append(("", "fg"))
+                spans.append((start_line, len(out) - 1, mi))
+                continue
             else:
                 out.extend(wrap_line(content, max(10, width - 2)))
             if len(out) > start_line:
                 spans.append((start_line, len(out) - 1, mi))
         self._display = out
         self._display_spans = spans
-        last = self.chat["messages"][-1] if self.chat["messages"] else {}
-        keep_dirty = self.busy and (
-            last.get("role") == "files"
-            or (last.get("role") == "assistant" and not last.get("content", "").strip())
-        )
-        if not keep_dirty:
-            self.dirty_chat = False
+        # While the agent works, Thinking lines change every frame: keep the
+        # chat cache dirty so the spinner and new operations are drawn live.
+        self.dirty_chat = bool(self.busy)
         return out
 
     def _thinking_lines(self) -> list[tuple[str, str]]:
@@ -3606,16 +3900,20 @@ class NanoTUI:
         out.append(("  ••• Thinking", "accent"))
         out.append(("  │", "dim"))
         rows: list[tuple[str, str]] = []
-        for op in self.ops:
+        for idx, op in enumerate(self.ops):
             status = op.get("status", "●")
             text = str(op.get("text", "")).strip() or "Операция"
+            icon = str(op.get("icon") or "").strip()
+            prefix = f"{icon} " if icon else ""
             if status == "✓":
-                rows.append((f"✓ {text}", "ok"))
+                rows.append((f"✓ {prefix}{text}", "ok"))
             elif status == "✕":
-                rows.append((f"✕ {text}", "err"))
+                rows.append((f"✕ {prefix}{text}", "err"))
             else:
-                rows.append((f"◈ {text}...", "warn"))
-        if not rows or self.busy:
+                frame = SPINNER[(self._frame + idx) % len(SPINNER)]
+                dots = "." * (1 + (self._frame // 2 + idx) % 3)
+                rows.append((f"{frame} {prefix}{text}{dots}", "warn"))
+        if not rows or (self.busy and not any(op.get("status") == "●" for op in self.ops)):
             rows.append(("○ Ожидание...", "dim"))
         for i, (text, style) in enumerate(rows):
             branch = "└─" if i == len(rows) - 1 else "├─"
