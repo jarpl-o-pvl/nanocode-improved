@@ -17,9 +17,10 @@ import json
 import re
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__
+from . import __version__, codeintel
 from .ai import AIError, AIPool, route_from_spec, stream_chat
 from .builder import parse_blocks
 from .config import Config
@@ -34,6 +35,7 @@ from .tools import (
     ToolRegistry,
     build_registry,
     format_label,
+    normalize_tool_args,
 )
 from .utils import short
 
@@ -64,19 +66,22 @@ AGENT_RULES = """
 Как работать:
 1. Сначала изучи проект: project_map, tree, glob, grep, read_file. Пойми архитектуру и найди нужные файлы.
 2. Составь план (update_plan) и выполняй подзадачи по очереди.
-3. Действуй реально: файлы, команды, зависимости, серверы.
+3. Действуй реально: файлы, команды, зависимости, серверы. Не спрашивай разрешения на обычные действия внутри задачи.
 4. После изменений проверяй результат: code_check, run_tests, run_command, start_process, browser_*.
-5. Упал тест или команда — прочитай ошибку, исправь причину, проверь снова.
-6. Не останавливайся на макете: реализуй все части задачи и проверь систему.
-7. Решение не работает — измени план.
-8. В конце краткий отчёт на языке пользователя: что сделано, что проверено, что не удалось.
+5. Упал тест или команда — прочитай ошибку, исправь причину, проверь снова. Ошибка инструмента — исправь аргументы и повтори вызов.
+6. Не останавливайся на макете и на обещаниях: «Запускаю», «Сейчас сделаю», «Начинаю» — это не завершение задачи. После каждого успешного вызова инструмента продолжай цикл.
+7. Не выдумывай результаты и не сообщай об успехе без подтверждения: файл должен реально существовать, команда — реально выполняться, тест — реально пройти.
+8. Решение не работает — измени план. Большие файлы читай частями (read_file offset/limit) до конца.
+9. В конце краткий отчёт на языке пользователя: что сделано, что проверено, что не удалось.
 
 Как вызывать инструменты:
 - Отдельной строкой: @@TOOL {{"name": "имя", "args": {{...}}}} (несколько — несколько строк).
-- Результат придёт сообщением "@@RESULT ...". Старый формат тоже работает: === FILE: путь === ... === END FILE ===, === READ: путь ===, === DELETE: путь ===.
-- Не выдумывай результаты: всё сделанное должно быть сделано инструментом. Ошибку инструмента прочитай и исправь вызов.
+- Указывай все обязательные аргументы (например path). Результат придёт сообщением "@@RESULT ok/error ...".
+- Старый формат тоже работает: === FILE: путь === ... === END FILE ===, === READ: путь ===, === DELETE: путь ===.
+- Ошибку инструмента прочитай и исправь вызов; не повторяй один и тот же неверный вызов.
 - Опасные команды (rm -rf /, sudo, shutdown, ...) требуют подтверждения. Отклонено — выбери безопасный путь.
-- Файлы меняй только внутри папки проекта: write_file (переписать), edit_file (точная замена old → new).
+- Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
+- Для независимых подзадач используй субагентов: subagent (role: developer, analyst, tester, debugger, reviewer, security, architect, documenter, researcher) или subagents — параллельно.
 """
 
 
@@ -319,22 +324,110 @@ def build_agent_prompt(
     return "\n\n".join(parts)
 
 
+def _join_continuation(first: str, more: str) -> str:
+    """Join a cut-off answer with its continuation, removing duplicated overlap."""
+    first = first or ""
+    more = more or ""
+    if not more:
+        return first
+    span = min(len(first), len(more), 300)
+    for k in range(span, 11, -1):
+        if first.endswith(more[:k]):
+            return first + more[k:]
+    if first.endswith("\n") or not first:
+        return first + more
+    return first + more
+
+
+_ACTION_MAP: dict[str, str] = {
+    "read_file": "read", "read_many": "read", "list_dir": "read", "tree": "read",
+    "file_info": "read", "image_info": "read", "read_pdf": "read", "list_images": "read",
+    "glob": "search", "grep": "search", "symbols": "search", "references": "search",
+    "project_map": "analyze", "code_check": "analyze", "import_cycles": "analyze",
+    "unused_imports": "analyze", "duplicates": "analyze", "security_scan": "analyze",
+    "unused_files": "analyze", "format_file": "edit",
+    "write_file_base64": "create", "edit_file": "edit", "insert_lines": "edit",
+    "delete_lines": "edit", "delete_file": "delete", "mkdir": "create_dir",
+    "rename_path": "move", "copy_path": "copy",
+    "run_command": "command", "start_process": "process", "stop_process": "process",
+    "list_processes": "process", "run_tests": "test",
+}
+for _git_tool in (
+    "git_status", "git_diff", "git_log", "git_commit", "git_branch", "git_checkout",
+    "git_branches", "git_merge", "git_init", "git_revert", "git_show", "git_compare",
+):
+    _ACTION_MAP[_git_tool] = "git"
+for _gh_tool in (
+    "github_whoami", "github_repos", "github_create_repo", "github_push",
+    "github_create_pr", "github_get", "github_issues", "github_prs",
+):
+    _ACTION_MAP[_gh_tool] = "github"
+
+_CODE_EXTS = (".py", ".pyw", ".json", ".toml", ".js", ".mjs", ".cjs")
+
+_ACTION_TASK_RE = re.compile(
+    r"(?i)(?:\b(?:создай|сделай|исправь|почини|добавь|допиши|удали|переименуй|перемести|скопируй|напиши|"
+    r"реализуй|запусти|установи|проверь|настрой|обнови|измени|отредактируй|доделай|собери|тесты|рефакторинг|"
+    r"create|make|build|fix|add|delete|remove|rename|write|implement|run|install|update|edit|refactor|"
+    r"test|check|move|copy|debug|deploy)\b)"
+)
+_PROMISE_RE = re.compile(
+    r"(?im)^\s*(?:[-*•>]\s*)?(?:\*\*)?(?:сейчас\s+|дальше\s+|теперь\s+)?"
+    r"(?:запускаю|начинаю|приступаю|приступаю к|выполняю|сделаю|создам|изменю|исправлю|удалю|добавлю|"
+    r"напишу|реализую|проверю|запущу|читаю|изучаю|анализирую|пишу|продолжаю|приступаю\s+к\s+выполнению|"
+    r"I\s+will|I'll|Let\s+me|Starting|Running|Now\s+I|Next,?\s+I)\b"
+)
+_DONE_RE = re.compile(
+    r"(?i)(?:готово|сделано|выполнено|завершено|успешно|проверено|подтверждено|создан[аоы]?\b|"
+    r"измен[её]н|удал[её]н|пройдено|done|completed|finished|successfully)"
+)
+_REFUSAL_RE = re.compile(
+    r"(?i)(?:отклонен|отказан|запрещ[её]н|политик[аи]\s+безопасности|не\s+могу|невозможно|не\s+удалось|"
+    r"не\s+выполнен|ошибк|остановлен|declin|refus|cannot|can't|blocked|not\s+possible)"
+)
+
+
+def _looks_premature(text: str) -> bool:
+    """True when the answer only announces an action instead of finishing."""
+    text = (text or "").strip()
+    if not text:
+        return False
+    if not _PROMISE_RE.search(text):
+        return False
+    if _DONE_RE.search(text):
+        return False
+    return True
+
+
+def _looks_refusal(text: str) -> bool:
+    return bool(_REFUSAL_RE.search(text or ""))
+
+
 def _cut(text: str, limit: int) -> str:
     if len(text) <= limit:
         return text
     return text[:limit] + "\n… (сокращено)"
 
 
-def _short_result(text: str, limit: int = 9000) -> str:
+def _short_result(text: str, limit: int = 16000) -> str:
     if len(text) <= limit:
         return text
-    head = int(limit * 0.8)
-    tail = limit - head - 40
-    return text[:head] + "\n… (результат сокращён) …\n" + text[-tail:]
+    head = int(limit * 0.75)
+    tail = limit - head - 60
+    return text[:head] + "\n… (результат сокращён из-за размера; прочитай частями) …\n" + text[-tail:]
+
 
 
 class AgentRunner:
-    """One autonomous agent run with real tools and live events."""
+    """One autonomous agent run with real tools and live events.
+
+    Cycle: get task → study project → plan → real tool calls → read results →
+    fix errors → continue → verify on disk → final report. Tool calls are
+    executed through ``ToolRegistry.execute`` (normalized arguments, checked
+    required fields, real errors). The run never accepts a promise or a
+    claim without real confirmation: a premature stop is pushed back, and
+    changed files plus tests are verified before the final answer is accepted.
+    """
 
     def __init__(
         self,
@@ -348,13 +441,15 @@ class AgentRunner:
         emit: Callable | None = None,
         approve: Callable | None = None,
         allow_dangerous: bool = False,
-        max_steps: int = 30,
+        max_steps: int = 40,
         max_seconds: int = 900,
         chat_fn: Callable | None = None,
         web_context: str = "",
         depth: int = 0,
         extra_system: str = "",
         registry: ToolRegistry | None = None,
+        verify: bool = True,
+        verify_tests: bool = True,
     ) -> None:
         self.cfg = cfg
         self.pool = pool
@@ -377,6 +472,13 @@ class AgentRunner:
         self._stopped = False
         self._all_visible = ""
         self._active_resp = None
+        self._last_finish_reason: str | None = None
+        self._last_tool: tuple[bool, str, str] = (False, "", "")
+        self._fail_sigs: dict[str, int] = {}
+        self._op_clock: dict[str, float] = {}
+        self.verify = verify
+        self.verify_tests = verify_tests
+        self.exec_log: list[dict] = []
         self.ctx = ToolContext(
             workspace, cfg, emit=self._emit, approve=approve, cancel=cancel,
             allow_dangerous=allow_dangerous, pool=pool, depth=depth,
@@ -398,11 +500,29 @@ class AgentRunner:
     def _op(self, kind: str, icon: str, text: str) -> str:
         self._rid += 1
         rid = f"{id(self):x}-{self.depth}-{self._rid}"
+        self._op_clock[rid] = time.perf_counter()
         self._emit(("op", rid, kind, icon, text))
         return rid
 
-    def _op_done(self, rid: str, ok: bool, text: str = "", reason: str = "") -> None:
-        self._emit(("op_done", rid, ok, text, reason))
+    def _op_done(self, rid: str, ok: bool, text: str = "", reason: str = "", elapsed: float | None = None) -> None:
+        if elapsed is None:
+            started = self._op_clock.pop(rid, None)
+            elapsed = (time.perf_counter() - started) if started is not None else 0.0
+        else:
+            self._op_clock.pop(rid, None)
+        self._emit(("op_done", rid, ok, text, reason, round(float(elapsed), 4)))
+
+    def _append_log(self, tool: str, action: str, target: str, ok: bool, reason: str, elapsed: float, out: str) -> None:
+        """Execution log entry built only from real tool calls, never from text."""
+        self.exec_log.append({
+            "tool": tool,
+            "action": action,
+            "target": target,
+            "ok": bool(ok),
+            "error": "" if ok else str(reason or ""),
+            "seconds": round(float(elapsed), 4),
+            "result": short(out, 240),
+        })
 
     def _run_hook(self, event: str, variables: dict) -> str:
         try:
@@ -434,6 +554,7 @@ class AgentRunner:
         self._active_resp = resp
 
     def _chat(self, messages: list[dict], on_visible: Callable[[str], None]) -> str:
+        self._last_finish_reason = None
         if self._chat_fn is not None:
             raw = str(self._chat_fn(list(messages)) or "")
             filt = AgentStreamFilter()
@@ -453,11 +574,15 @@ class AgentRunner:
             if visible:
                 on_visible(visible)
 
+        def on_finish(reason: str) -> None:
+            self._last_finish_reason = str(reason or "").lower() or None
+
         text, stopped = stream_chat(
             self.cfg, route, messages, on_delta, self.cancel,
             on_response=self._on_response, max_tokens=max_tokens, temperature=temperature,
             on_wait=lambda sec: self._emit(("status", f"Лимит бесплатного ИИ: жду {int(sec)} с…")),
             on_notice=lambda note: self._emit(("status", note)),
+            on_finish=on_finish,
         )
         tail = filt.flush()
         if tail:
@@ -465,21 +590,86 @@ class AgentRunner:
         self._stopped = bool(stopped)
         return text
 
+    def _truncated(self, raw: str) -> bool:
+        """Detect an unfinished generation (token limit, open fence or JSON)."""
+        text = raw or ""
+        if not text.strip():
+            return False
+        if self._last_finish_reason in ("length", "max_tokens"):
+            return True
+        if text.count("```") % 2 == 1:
+            return True
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(TOOL_PREFIX):
+                rest = stripped[len(TOOL_PREFIX):].strip().lstrip(":").strip()
+                if rest.count("{") > rest.count("}"):
+                    return True
+        return False
+
+    def _chat_full(self, messages: list[dict], on_visible: Callable[[str], None]) -> str:
+        """Get a complete model answer; continue it automatically when cut off."""
+        raw = self._chat(messages, on_visible)
+        tries = 0
+        while tries < 2 and self._truncated(raw):
+            if self.cancel is not None and self.cancel.is_set():
+                break
+            tries += 1
+            op = self._op("think", "◈", "Продолжаю оборванную генерацию")
+            messages.append({"role": "assistant", "content": raw})
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Твой предыдущий ответ оборвался из-за лимита генерации. Продолжи ровно с места "
+                    "остановки, без повторения уже написанного и без начала заново."
+                ),
+            })
+            try:
+                more = self._chat(messages, lambda chunk: None)
+            finally:
+                messages.pop()
+                messages.pop()
+            if not more:
+                self._op_done(op, False, "Продолжение генерации", "пустой ответ")
+                break
+            raw = _join_continuation(raw, more)
+            self._op_done(op, True, f"Генерация продолжена (часть {tries + 1})")
+            self._stopped = False
+        return raw
+
     # -------------------------------------------------------------- execute
+    @staticmethod
+    def _action_for(spec, args: dict, name: str, ctx: ToolContext) -> str:
+        if name == "write_file":
+            rel = str(args.get("path") or "")
+            try:
+                if rel and ctx.workspace.resolve(rel).is_file():
+                    return "edit"
+            except Exception:
+                pass
+            return "create"
+        return _ACTION_MAP.get(name) or spec.category or spec.kind or "tool"
+
+    @staticmethod
+    def _target_for(args: dict) -> str:
+        for key in ("path", "src", "url", "name", "repo", "id", "command", "query", "task", "pattern"):
+            value = args.get(key)
+            if isinstance(value, (list, tuple)):
+                value = ", ".join(str(v) for v in value[:4])
+            if value:
+                return str(value).replace("\n", " ")[:100]
+        return ""
+
     def _execute(self, call: dict) -> str:
         name = str(call.get("name") or "")
-        args = call.get("args")
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                args = {}
-        if not isinstance(args, dict):
-            args = {}
+        args = normalize_tool_args(name, call.get("args"))
+        self._last_tool = (False, "", "")
         if name == "__parse_error__":
-            raw = str((args or {}).get("raw") or "")
+            raw = str((call.get("args") or {}).get("raw") or "")
             op = self._op("tool", "◆", "Разбираю вызов инструмента")
-            self._op_done(op, False, "Разбираю вызов инструмента", "некорректный JSON")
+            self._op_done(op, False, "Разбираю вызов инструмента", "некорректный JSON", 0.0)
+            self._append_log(name, "parse", raw[:80], False, "некорректный JSON", 0.0, "")
+            self._last_tool = (False, "", "некорректный JSON")
             return (
                 "@@RESULT error parse\n"
                 "Не удалось разобрать вызов инструмента. Пиши ровно одну строку: "
@@ -488,11 +678,16 @@ class AgentRunner:
             )
         spec = self.registry.get(name)
         if spec is None:
-            names = ", ".join(self.registry.names())
+            names = ", ".join(self.registry.names()[:40])
             op = self._op("tool", "◆", f"Неизвестный инструмент: {name}")
-            self._op_done(op, False, f"Неизвестный инструмент: {name}", "нет такого инструмента")
+            self._op_done(op, False, f"Неизвестный инструмент: {name}", "нет такого инструмента", 0.0)
+            self._append_log(name, "unknown", "", False, "нет такого инструмента", 0.0, "")
+            self._last_tool = (False, "", "нет такого инструмента")
             return f"@@RESULT error {name}\nНеизвестный инструмент «{name}». Доступные: {names}\n@@END"
         label = format_label(spec, args, self.ctx)
+        action = self._action_for(spec, args, name, self.ctx)
+        target = self._target_for(args)
+        started = time.perf_counter()
         op = self._op(spec.kind, spec.icon, label)
         hook_notes: list[str] = []
         file_hint = ""
@@ -501,37 +696,19 @@ class AgentRunner:
                 file_hint = str(args.get(key))
                 break
         pre = self._run_hook("PreToolUse", {
-            "tool": name, "args": json.dumps(args, ensure_ascii=False)[:400],
+            "tool": name, "args": json.dumps(args, ensure_ascii=False, default=str)[:400],
             "path": file_hint, "file": file_hint, "root": str(self.ctx.root),
         })
         if pre:
             hook_notes.append(pre)
-        ok = True
-        reason = ""
-        out = ""
-        try:
-            result = spec.func(self.ctx, args)
-            if isinstance(result, tuple) and len(result) == 3:
-                out, ok, reason = str(result[0]), bool(result[1]), str(result[2] or "")
-            elif isinstance(result, tuple) and len(result) == 2:
-                out, ok = str(result[0]), bool(result[1])
-            else:
-                out = "" if result is None else str(result)
-        except ToolError as exc:
-            ok = False
-            reason = short(str(exc), 120)
-            out = f"Ошибка: {exc}"
-        except Exception as exc:  # noqa: BLE001
-            ok = False
-            reason = f"внутренняя ошибка: {short(str(exc), 90)}"
-            out = f"Ошибка выполнения инструмента: {exc}"
+        out, ok, reason = self.registry.execute(self.ctx, name, args)
         post = self._run_hook("PostToolUse", {
             "tool": name, "ok": "1" if ok else "0", "result": short(out, 240),
             "path": file_hint, "file": file_hint, "root": str(self.ctx.root),
         })
         if post:
             hook_notes.append(post)
-        if spec.category == "files" and ok and file_hint:
+        if ok and file_hint and action in ("create", "edit", "delete", "move", "copy", "write"):
             edit_hook = self._run_hook("PostEdit", {
                 "tool": name, "file": file_hint, "path": file_hint,
                 "ok": "1", "root": str(self.ctx.root),
@@ -540,7 +717,10 @@ class AgentRunner:
                 hook_notes.append(edit_hook)
         if hook_notes:
             out = out + "\n" + "\n".join(note for note in hook_notes if note)
-        self._op_done(op, ok, label, reason)
+        elapsed = time.perf_counter() - started
+        self._op_done(op, ok, label, reason, elapsed)
+        self._append_log(name, action, target, ok, reason, elapsed, out)
+        self._last_tool = (ok, out, reason)
         header = f"@@RESULT {'ok' if ok else 'error'} {name}"
         return f"{header}\n{_short_result(out)}\n@@END"
 
@@ -552,7 +732,9 @@ class AgentRunner:
 
     def _run_subagent(self, role: str, task: str, context: str = "") -> str:
         role_key = (role or "developer").strip().lower()
-        role_text = SUBAGENT_ROLES.get(role_key, SUBAGENT_ROLES["developer"])
+        if role_key not in SUBAGENT_ROLES:
+            return f"Субагент: неизвестная роль «{role}». Доступные роли: " + ", ".join(SUBAGENT_ROLES)
+        role_text = SUBAGENT_ROLES[role_key]
         if self._sub_registry is None:
             self._sub_registry = build_registry(include_subagents=False, include_plugins=True)
         extra = ""
@@ -563,41 +745,174 @@ class AgentRunner:
                 self.cfg, self.pool, self.workspace,
                 ai_mode=self.ai_mode, cancel=self.cancel, emit=self._sub_emit,
                 approve=None, allow_dangerous=self.allow_dangerous,
-                max_steps=min(10, self.max_steps), max_seconds=min(240, self.max_seconds),
+                max_steps=min(12, self.max_steps), max_seconds=min(240, max(60, self.max_seconds)),
                 chat_fn=self._chat_fn, depth=self.depth + 1, extra_system=extra,
                 registry=self._sub_registry,
             )
-            # Subagent gets its own role prompt instead of the main rules.
             result = sub.run(task, role_text=role_text, history=[])
         except Exception as exc:  # noqa: BLE001
-            return f"Субагент [{role_key}] — ошибка: {exc}"
+            return f"Субагент [{role_key}] — ошибка запуска: {exc}"
+        # Merge the real changes of the subagent into the main run state so
+        # the main agent verifies and reports them together.
+        ctx = self.ctx
+        for rel in result.get("created") or []:
+            if rel not in ctx.created:
+                ctx.created.append(rel)
+        for rel in result.get("edited") or []:
+            if rel not in ctx.edited:
+                ctx.edited.append(rel)
+        for rel in result.get("deleted") or []:
+            if rel not in ctx.deleted:
+                ctx.deleted.append(rel)
+        for pair in result.get("renamed") or []:
+            item = (str(pair[0]), str(pair[1])) if isinstance(pair, (list, tuple)) and len(pair) == 2 else None
+            if item and item not in ctx.renamed:
+                ctx.renamed.append(item)
+        for rel in result.get("changed") or []:
+            if rel not in ctx.changed:
+                ctx.changed.append(rel)
+        for entry in getattr(sub, "exec_log", []) or []:
+            item = dict(entry)
+            item["subagent"] = role_key
+            self.exec_log.append(item)
         status = "готово" if result.get("ok") else ("остановлен" if result.get("stopped") else "не завершено")
         text = (result.get("text") or "").strip() or "(нет текста отчёта)"
         return (
             f"Субагент [{role_key}] — {status}, шагов {result.get('steps', 0)}, "
+            f"инструментов {len(getattr(sub, 'exec_log', []) or [])}, "
             f"изменено файлов {len(result.get('changed') or [])}.\nОтчёт:\n{text}"
         )
 
     # ------------------------------------------------------------ compression
     @staticmethod
-    def _compress(messages: list[dict], limit: int = 46000) -> list[dict]:
-        if sum(len(m.get("content", "")) for m in messages) <= limit:
+    def _compress(messages: list[dict], limit: int = 56000) -> list[dict]:
+        """Keep the task, the latest steps and shorten old details without loss of the goal."""
+        def size(items: list[dict]) -> int:
+            return sum(len(str(m.get("content", ""))) for m in items)
+
+        if size(messages) <= limit:
             return messages
-        head = messages[:2]
-        middle = [dict(m) for m in messages[2:]]
-        keep_tail = 8
-        if len(middle) > keep_tail:
-            middle = middle[-keep_tail:]
-        for m in middle[:-2]:
-            content = m.get("content", "")
-            if len(content) > 700:
-                m["content"] = content[:450] + "\n… [сжато для экономии контекста] …\n" + content[-150:]
-        messages = head + middle
-        if sum(len(m.get("content", "")) for m in messages) > limit:
-            for m in messages[2:-1]:
-                if len(m.get("content", "")) > 2200:
-                    m["content"] = m["content"][:1600] + "\n… [сжато] …"
-        return messages
+        system = messages[0]
+        task_msg = None
+        for item in reversed(messages):
+            if item.get("role") == "user" and not str(item.get("content", "")).startswith("Результаты инструментов:"):
+                task_msg = item
+                break
+        rest = [m for m in messages[1:] if m is not task_msg]
+        keep_tail = 10
+        if len(rest) > keep_tail:
+            rest = rest[-keep_tail:]
+        out: list[dict] = [system] + ([task_msg] if task_msg is not None else [])
+        for item in rest:
+            m = dict(item)
+            content = str(m.get("content", ""))
+            if len(content) > 1400:
+                head = 900
+                m["content"] = content[:head] + "\n… [сжато для экономии контекста; полный результат был в предыдущем шаге] …\n" + content[-250:]
+            out.append(m)
+        if size(out) > limit:
+            for m in out[2:-2]:
+                content = str(m.get("content", ""))
+                if len(content) > 600:
+                    m["content"] = content[:420] + "\n… [сжато] …"
+        return out
+
+    # ----------------------------------------------------------- verification
+    def _project_has_tests(self) -> bool:
+        if not self.verify_tests:
+            return False
+        root = self.ctx.root
+        for name in ("tests", "test", "__tests__", "spec"):
+            if (root / name).is_dir():
+                return True
+        for marker in ("pytest.ini", "conftest.py", "tox.ini", "Cargo.toml", "go.mod", "Makefile"):
+            if (root / marker).is_file():
+                return True
+        return False
+
+    def _verify_changes(self) -> tuple[bool, list[str], dict]:
+        """Check on disk what the agent reports: files, syntax, real tests."""
+        ctx = self.ctx
+        issues: list[str] = []
+        info: dict = {
+            "created": len(ctx.created), "edited": len(ctx.edited),
+            "deleted": len(ctx.deleted), "renamed": len(ctx.renamed),
+        }
+        for rel in list(ctx.created) + list(ctx.edited):
+            if not (ctx.root / rel).is_file():
+                issues.append(f"файл отсутствует на диске: {rel}")
+        for rel in list(ctx.deleted):
+            if (ctx.root / rel).exists():
+                issues.append(f"файл не удалён: {rel}")
+        for pair in list(ctx.renamed):
+            if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+                continue
+            src, dst = str(pair[0]), str(pair[1])
+            if dst in ctx.deleted or src in ctx.deleted:
+                continue  # renamed and then really deleted; deleted check covers it
+            if (ctx.root / src).exists():
+                issues.append(f"старый путь всё ещё существует: {src}")
+            if not (ctx.root / dst).exists():
+                issues.append(f"новый путь не существует: {dst}")
+        code_files = [
+            rel for rel in dict.fromkeys(ctx.changed)
+            if (ctx.root / rel).is_file() and Path(rel).suffix.lower() in _CODE_EXTS
+        ]
+        diags: list[str] = []
+        for rel in code_files:
+            try:
+                found, _checked = codeintel.check_syntax(ctx.root, rel)
+            except Exception:
+                found = []
+            diags.extend(found or [])
+        if diags:
+            issues.append("ошибки синтаксиса: " + "; ".join(diags[:5]))
+        info["syntax_checked"] = len(code_files)
+        if code_files and self.verify_tests and (not ctx.tests_ran or ctx.test_ok is False):
+            if self._project_has_tests():
+                self._execute({"name": "run_tests", "args": {}})
+        if ctx.tests_ran:
+            info["tests_ran"] = True
+            info["tests_ok"] = bool(ctx.test_ok)
+            info["tests"] = ctx.test_summary
+            if ctx.test_ok is False:
+                issues.append("тесты не пройдены (" + (ctx.test_summary or "см. вывод run_tests") + ")")
+        return (not issues), issues, info
+
+    @staticmethod
+    def _verification_note(info: dict) -> str:
+        parts: list[str] = []
+        if info.get("created"):
+            parts.append(f"создано файлов {info['created']}")
+        if info.get("edited"):
+            parts.append(f"изменено файлов {info['edited']}")
+        if info.get("deleted"):
+            parts.append(f"удалено файлов {info['deleted']}")
+        if info.get("renamed"):
+            parts.append(f"переименовано/перемещено {info['renamed']}")
+        if info.get("syntax_checked"):
+            parts.append(f"синтаксис проверен ({info['syntax_checked']} файлов): ошибок нет")
+        if info.get("tests_ran"):
+            ok = info.get("tests_ok")
+            parts.append("тесты пройдены" if ok else "тесты не пройдены")
+        if not parts:
+            return "Проверено: реальных изменений файлов не было."
+        return "Проверено инструментами: " + ", ".join(parts) + "."
+
+    def _progress_summary(self) -> str:
+        ctx = self.ctx
+        parts: list[str] = []
+        if ctx.created:
+            parts.append("создано: " + ", ".join(ctx.created[:8]))
+        if ctx.edited:
+            parts.append("изменено: " + ", ".join(ctx.edited[:8]))
+        if ctx.deleted:
+            parts.append("удалено: " + ", ".join(ctx.deleted[:8]))
+        if ctx.renamed:
+            parts.append("переименовано: " + ", ".join(f"{a} → {b}" for a, b in ctx.renamed[:5]))
+        if ctx.plan:
+            parts.append("план: " + "; ".join(f"{i + 1}) {s}" for i, s in enumerate(ctx.plan[:8])))
+        return "; ".join(parts)
 
     # ------------------------------------------------------------------- run
     def run(
@@ -610,6 +925,8 @@ class AgentRunner:
         started = time.time()
         self._stopped = False
         self._all_visible = ""
+        self.exec_log = []
+        self._fail_sigs = {}
         ctx = self.ctx
         # Connect MCP servers once so their tools appear in the prompt.
         try:
@@ -640,6 +957,16 @@ class AgentRunner:
         steps = 0
         ok = False
         stop_reason = ""
+        tool_rounds = 0
+        tool_ok_total = 0
+        no_progress = 0
+        premature_nudges = 0
+        no_tool_nudges = 0
+        verify_attempts = 0
+        verified = False
+        verification_info: dict = {}
+        verification_issues: list[str] = []
+        action_task = bool(_ACTION_TASK_RE.search(question or ""))
         try:
             for step in range(1, self.max_steps + 1):
                 if self.cancel is not None and self.cancel.is_set():
@@ -660,7 +987,7 @@ class AgentRunner:
                     self._emit(("delta", chunk))
 
                 try:
-                    raw = self._chat(messages, on_visible)
+                    raw = self._chat_full(messages, on_visible)
                 except AIError as exc:
                     self._op_done(think, False, "В размышлениях", short(str(exc), 100))
                     raise
@@ -678,40 +1005,151 @@ class AgentRunner:
                     if self._stopped or (self.cancel is not None and self.cancel.is_set()):
                         stop_reason = stop_reason or "остановлено пользователем"
                     break
-                if not calls:
-                    final_text = strip_tool_lines(raw)
+                if calls:
+                    tool_rounds += 1
+                    messages.append({"role": "assistant", "content": raw})
+                    results: list[str] = []
+                    round_ok = 0
+                    changed_before = len(ctx.changed)
+                    repeated_fail = False
+                    for call in calls:
+                        if self.cancel is not None and self.cancel.is_set():
+                            self._stopped = True
+                            stop_reason = stop_reason or "остановлено пользователем"
+                            break
+                        results.append(self._execute(call))
+                        ok_flag = self._last_tool[0]
+                        try:
+                            sig = json.dumps(
+                                {"name": call.get("name"), "args": call.get("args")},
+                                ensure_ascii=False, sort_keys=True, default=str,
+                            )[:400]
+                        except Exception:
+                            sig = str(call.get("name"))
+                        if ok_flag:
+                            round_ok += 1
+                            self._fail_sigs.pop(sig, None)
+                        else:
+                            self._fail_sigs[sig] = self._fail_sigs.get(sig, 0) + 1
+                            if self._fail_sigs[sig] >= 3:
+                                repeated_fail = True
+                    tool_ok_total += round_ok
+                    if self._stopped:
+                        final_text = strip_tool_lines(self._all_visible)
+                        break
+                    if not final_text:
+                        # Remember the latest visible text in case the next round fails.
+                        final_text = strip_tool_lines(self._all_visible)
+                    if round_ok or len(ctx.changed) > changed_before:
+                        no_progress = 0
+                    else:
+                        no_progress += 1
+                    if repeated_fail:
+                        results.append(
+                            "ВНИМАНИЕ: один и тот же вызов с ошибкой уже повторялся 3 раза. "
+                            "Не повторяй его снова: прочитай текст ошибки, измени аргументы или выбери другой инструмент."
+                        )
+                    if not round_ok and no_progress >= 4:
+                        self._stopped = True
+                        stop_reason = "нет прогресса: 4 шага подряд без успешных действий"
+                        op = self._op("plan", "≡", "Нет прогресса — подвожу итог")
+                        self._op_done(op, False, "Нет прогресса", stop_reason)
+                        break
+                    results.append(
+                        "Продолжай выполнение задачи. Если всё готово и проверено — дай итоговый отчёт "
+                        "на языке пользователя без вызовов инструментов."
+                    )
+                    messages.append({"role": "user", "content": "Результаты инструментов:\n" + "\n\n".join(results)})
+                    messages = self._compress(messages)
+                    continue
+                # No tool calls: the model wants to finish. Check it is real.
+                visible = strip_tool_lines(raw)
+                if _looks_premature(visible) and premature_nudges < 2:
+                    premature_nudges += 1
+                    messages.append({"role": "assistant", "content": raw})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Ты остановился на объявлении намерения, но не выполнил задачу. Фразы «Запускаю», "
+                            "«Сейчас сделаю», «Создам» не завершают задачу. Продолжи автономный цикл: вызови "
+                            "нужные инструменты и проверь результат."
+                        ),
+                    })
+                    continue
+                if action_task and not ctx.changed and tool_ok_total == 0:
+                    if _looks_refusal(visible):
+                        final_text = visible
+                        ok = True
+                        break
+                    if no_tool_nudges < 1:
+                        no_tool_nudges += 1
+                        messages.append({"role": "assistant", "content": raw})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Задача требует действий, но ни одна операция инструментов не выполнена успешно. "
+                                "Не сообщай о результате без реальных операций. Вызови инструменты (read_file, "
+                                "write_file, edit_file, run_command...) или честно скажи, что не можешь выполнить."
+                            ),
+                        })
+                        continue
+                    ok = False
+                    stop_reason = "задача не подтверждена действиями инструментов"
+                    final_text = visible + (
+                        "\n\nНе подтверждено: ни одна операция инструментов не выполнена успешно, "
+                        "результат не проверен на диске."
+                    )
+                    break
+                if ctx.changed or ctx.tests_ran:
+                    ok_v, issues, vinfo = self._verify_changes() if self.verify else (True, [], {})
+                    verification_info = vinfo
+                    verification_issues = issues
+                    if not ok_v and verify_attempts < 2:
+                        verify_attempts += 1
+                        messages.append({"role": "assistant", "content": raw})
+                        messages.append({
+                            "role": "user",
+                            "content": (
+                                "Финальная проверка результата не пройдена:\n- " + "\n- ".join(issues) +
+                                "\nИсправь проблемы инструментами и проверь снова. Не сообщай об успехе, пока проверка не пройдёт."
+                            ),
+                        })
+                        continue
+                    if not ok_v:
+                        verified = False
+                        final_text = visible + "\n\n✗ Проверка не пройдена: " + "; ".join(issues[:4])
+                        ok = False
+                        stop_reason = "проверка результата не пройдена"
+                        break
+                    verified = True
+                    note = self._verification_note(vinfo)
+                    final_text = (visible + "\n\n" + note) if visible else note
                     ok = True
                     break
-                messages.append({"role": "assistant", "content": raw})
-                results: list[str] = []
-                for call in calls:
-                    if self.cancel is not None and self.cancel.is_set():
-                        self._stopped = True
-                        stop_reason = stop_reason or "остановлено пользователем"
-                        break
-                    results.append(self._execute(call))
-                if self._stopped:
-                    final_text = strip_tool_lines(self._all_visible)
-                    break
-                if not final_text:
-                    # Remember the latest visible text in case the next round fails.
-                    final_text = strip_tool_lines(self._all_visible)
-                results.append(
-                    "Продолжай выполнение задачи. Если всё готово и проверено — дай итоговый отчёт "
-                    "на языке пользователя без вызовов инструментов."
-                )
-                messages.append({"role": "user", "content": "Результаты инструментов:\n" + "\n\n".join(results)})
-                messages = self._compress(messages)
+                final_text = visible
+                ok = True
+                break
             else:
                 self._stopped = True
                 stop_reason = f"достигнут лимит шагов ({self.max_steps})"
-                final_text = strip_tool_lines(self._all_visible)
                 op = self._op("plan", "≡", "Лимит шагов — подвожу итог")
                 self._op_done(op, False, "Лимит шагов", stop_reason)
-            if self._stopped and stop_reason and self.cancel is not None and self.cancel.is_set():
-                if self._all_visible.strip():
-                    self._emit(("delta", "\n\n*Остановлено пользователем.*\n"))
-            elif not ok and stop_reason and not final_text:
+            if self._stopped and stop_reason:
+                summary = self._progress_summary()
+                note = f"Работа остановлена: {stop_reason}."
+                if summary:
+                    note += " Что сделано: " + summary + ". Что осталось: завершить задачу и проверить результат."
+                if "остановлено пользователем" in stop_reason:
+                    if self._all_visible.strip():
+                        self._emit(("delta", "\n\n*Остановлено пользователем.*\n"))
+                    final_text = final_text or strip_tool_lines(self._all_visible)
+                else:
+                    if final_text.strip():
+                        final_text = final_text.rstrip() + "\n\n" + note
+                    else:
+                        final_text = note
+                    self._emit(("delta", f"\n\n*{note}*\n"))
+            elif not ok and stop_reason and not final_text.strip():
                 self._emit(("delta", f"\n\n*Работа остановлена: {stop_reason}.*\n"))
                 final_text = f"Работа остановлена: {stop_reason}."
         except Exception:
@@ -745,6 +1183,11 @@ class AgentRunner:
             "stopped": self._stopped,
             "ok": bool(ok and not self._stopped),
             "stop_reason": stop_reason,
+            "verified": bool(verified),
+            "verification": verification_info,
+            "verification_issues": verification_issues,
+            "log": list(self.exec_log),
+            "tools": len(self.exec_log),
             "created": list(ctx.created),
             "edited": list(ctx.edited),
             "deleted": list(ctx.deleted),

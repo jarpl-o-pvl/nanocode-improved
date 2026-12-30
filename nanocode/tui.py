@@ -1390,8 +1390,9 @@ class NanoTUI:
         items = msg.get("files") or []
         has_created = any((item.get("action") or "created") in ("created", "renamed") for item in items)
         has_edited = any(item.get("action") == "edited" for item in items)
-        if msg.get("errors"):
-            msg["title"] = "Files changed" if has_edited and not has_created else "Files created"
+        has_deleted = any(item.get("action") == "deleted" for item in items)
+        if has_deleted and not has_created:
+            msg["title"] = "Files deleted" if has_edited is False and all(item.get("action") == "deleted" for item in items) else "Files changed"
         else:
             msg["title"] = "Files changed" if has_edited and not has_created else "Files created"
         self._last_files = None
@@ -1465,13 +1466,15 @@ class NanoTUI:
                         idx = self._op(text, kind=okind, icon=icon)
                         rid_map[rid] = idx
                 elif kind == "op_done":
-                    _, rid, ok, text, reason = event
+                    _, rid, ok, text, reason = event[:5]
                     with lock:
                         idx = rid_map.pop(rid, None)
                     label = text or ""
                     if not ok and reason:
                         label = f"{label} — {reason}" if label else reason
                     self._op_done(idx, "✓" if ok else "✕", label or None)
+                    if idx is not None and len(event) > 5 and event[5] is not None:
+                        self.ops[idx]["elapsed"] = float(event[5])
                 elif kind == "delta":
                     q.put(("delta", assistant, event[1]))
                 elif kind == "file":
@@ -2530,8 +2533,18 @@ class NanoTUI:
                     }
                     self.chat["messages"].append(msg)
                     self._last_files = msg
-                if not any(item.get("path") == path for item in msg["files"]):
+                existing = next((item for item in msg["files"] if item.get("path") == path), None)
+                if existing is None:
                     msg["files"].append({"path": path, "done": False, "error": "", "action": action})
+                else:
+                    # The same path changed again (e.g. created then deleted):
+                    # show the latest real action, not the old one.
+                    existing["action"] = action
+                    existing["done"] = False
+                    existing["error"] = ""
+                    if action == "deleted":
+                        msg["title"] = "Changing files"
+                        msg["done"] = False
                 self._turn_files = True
                 self._changed_files.add(path)
                 self.dirty_chat = True

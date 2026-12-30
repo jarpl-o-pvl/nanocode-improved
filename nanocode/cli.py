@@ -225,7 +225,7 @@ def _cmd_task(args: argparse.Namespace, cfg: Config) -> int:
                 print(f"◈ {ev[4]}", flush=True)
         elif kind == "op_done":
             if not quiet:
-                _k, _rid, ok, text, reason = ev
+                _k, _rid, ok, text, reason = ev[:5]
                 mark = "✓" if ok else "✕"
                 extra = f" — {reason}" if (not ok and reason) else ""
                 print(f"{mark} {text}{extra}", flush=True)

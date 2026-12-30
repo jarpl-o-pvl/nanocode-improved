@@ -74,6 +74,143 @@ class ToolSpec:
     kind: str = "tool"
     args_example: str = ""
     category: str = ""
+    required: tuple[str, ...] = ()
+
+
+# Required arguments for the built-in tools. The agent checks them before a
+# tool runs, so the model gets a clear error instead of a crash.
+REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "read_file": ("path",), "read_many": ("paths",), "glob": ("pattern",),
+    "grep": ("pattern",), "file_info": ("path",), "references": ("name",),
+    "unused_imports": ("path",), "format_file": ("path",), "image_info": ("path",),
+    "read_pdf": ("path",),
+    "write_file": ("path", "content"), "write_file_base64": ("path", "data"),
+    "edit_file": ("path", "old", "new"), "insert_lines": ("path", "content"),
+    "delete_lines": ("path", "start", "end"), "delete_file": ("path",),
+    "mkdir": ("path",), "rename_path": ("src", "dst"), "copy_path": ("src", "dst"),
+    "run_command": ("command",), "start_process": ("command",), "stop_process": ("id",),
+    "git_commit": ("message",), "git_branch": ("name",), "git_checkout": ("name",),
+    "git_merge": ("name",), "git_revert": ("commit",), "git_compare": ("base",),
+    "github_create_repo": ("name",), "github_push": ("message",),
+    "github_create_pr": ("title", "head"), "github_get": ("path",),
+    "web_search": ("query",), "web_fetch": ("url",), "browser_open": ("url",),
+    "browser_click": ("selector",), "browser_fill": ("selector",),
+    "remember": ("text",), "recall": ("query",), "use_skill": ("name",),
+    "save_skill": ("name", "content"), "rollback": ("id",),
+    "mcp_call": ("server", "tool"), "update_plan": ("steps",),
+    "subagent": ("task",),
+}
+
+# Argument names models often invent -> canonical tool argument names.
+_ARG_ALIASES: dict[str, str] = {
+    "file_path": "path", "filepath": "path", "filename": "path", "file": "path",
+    "filePath": "path", "target": "path", "target_path": "path",
+    "cmd": "command", "old_string": "old", "old_text": "old", "search": "old",
+    "new_string": "new", "new_text": "new", "replacement": "new",
+    "from": "src", "source": "src", "to": "dst", "destination": "dst",
+    "after": "after_line", "line": "after_line",
+    "start_line": "start", "end_line": "end", "query": "query",
+}
+_INT_ARGS = ("offset", "limit", "start", "end", "after_line", "timeout", "max_results", "depth", "max_chars", "start_line", "end_line")
+_EMPTY_OK = ("content", "new", "data", "message", "context", "files", "command", "label")
+
+
+def normalize_tool_args(name: str, raw: Any) -> dict:
+    """Turn whatever the model sent into a plain dict with canonical keys."""
+    args: dict = {}
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            raw = {}
+        else:
+            try:
+                raw = json.loads(text)
+            except ValueError:
+                raw = {}
+    if isinstance(raw, dict):
+        args = {str(k): v for k, v in raw.items()}
+    if name in ("write_file", "insert_lines", "append_file", "write_file_base64") and "path" not in args and "file_path" not in args:
+        for alt in ("filepath", "filename", "file"):
+            if alt in args:
+                args["path"] = args.pop(alt)
+                break
+    if name in ("write_file", "write_file_base64", "insert_lines") and "content" not in args and "text" in args:
+        args["content"] = args.pop("text")
+    if name == "write_file_base64" and "data" not in args and "content" in args:
+        args["data"] = args.pop("content")
+    if name in ("edit_file",) and "old" not in args and "search" in args:
+        args["old"] = args.pop("search")
+    for alias, canon in _ARG_ALIASES.items():
+        if alias in args and canon not in args:
+            args[canon] = args.pop(alias)
+        elif alias in args and alias != canon:
+            # Keep explicit canonical value; drop the duplicate alias.
+            args.pop(alias)
+    if name in ("grep", "glob") and "pattern" not in args and "regex" in args:
+        args["pattern"] = args.pop("regex")
+    if name in ("rename_path", "copy_path") and "path" in args and "src" not in args:
+        args["src"] = args.pop("path")
+    for key in ("paths", "steps", "tasks", "files"):
+        value = args.get(key)
+        if isinstance(value, str) and value.strip().startswith("["):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, list):
+                args[key] = parsed
+    if name == "stop_process" and "id" not in args and "pid" in args:
+        args["id"] = args.pop("pid")
+    if name == "web_search" and "query" not in args and "pattern" in args:
+        args["query"] = args.pop("pattern")
+    return args
+
+
+def validate_tool_args(spec: ToolSpec, args: dict) -> list[str]:
+    """Return human-readable problems with the arguments (empty = valid)."""
+    problems: list[str] = []
+    if not isinstance(args, dict):
+        return ["args должен быть JSON-объектом"]
+    required = spec.required or REQUIRED_ARGS.get(spec.name, ())
+    for key in required:
+        if key not in args or args.get(key) is None:
+            problems.append(f"Не хватает обязательного аргумента «{key}»")
+            continue
+        value = args.get(key)
+        if isinstance(value, str) and not value.strip() and key not in _EMPTY_OK:
+            problems.append(f"Аргумент «{key}» пустой")
+    for key, value in args.items():
+        if key not in _INT_ARGS or value in (None, ""):
+            continue
+        if isinstance(value, bool):
+            problems.append(f"Аргумент «{key}» должен быть числом")
+            continue
+        try:
+            int(value)
+        except (TypeError, ValueError):
+            problems.append(f"Аргумент «{key}» должен быть числом, получено: {str(value)[:30]}")
+    if spec.name == "read_many":
+        paths = args.get("paths")
+        if not isinstance(paths, (list, tuple)) and not isinstance(paths, str):
+            problems.append("Аргумент «paths» должен быть списком путей")
+        elif isinstance(paths, (list, tuple)) and not [p for p in paths if str(p).strip()]:
+            problems.append("Список «paths» пуст")
+    if spec.name == "update_plan":
+        steps = args.get("steps")
+        if not isinstance(steps, (list, tuple)) and not isinstance(steps, str):
+            problems.append("Аргумент «steps» должен быть списком шагов")
+    if spec.name in ("subagents",):
+        tasks = args.get("tasks")
+        if not isinstance(tasks, (list, tuple)) or not tasks:
+            problems.append("Нужен непустой список tasks: [{\"role\": ..., \"task\": ...}]")
+    if spec.name == "edit_file" and isinstance(args.get("old"), str) and args.get("old") == "":
+        problems.append("Аргумент «old» не может быть пустым; для нового файла используй write_file")
+    return problems
+
+
+def short_text(text: str, limit: int = 120) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 class ToolRegistry:
@@ -83,7 +220,39 @@ class ToolRegistry:
         self._tools: dict[str, ToolSpec] = {}
 
     def register(self, spec: ToolSpec) -> None:
+        if not spec.required:
+            spec.required = REQUIRED_ARGS.get(spec.name, ())
         self._tools[spec.name] = spec
+
+    def execute(self, ctx: "ToolContext", name: str, args: Any) -> tuple[str, bool, str]:
+        """Normalize, validate and run one tool; never raises for tool errors.
+
+        Returns (output, ok, reason). Validation problems are reported to the
+        model as a real error, so it can fix the call and retry.
+        """
+        spec = self._tools.get(name)
+        if spec is None:
+            return f"Ошибка: неизвестный инструмент «{name}»", False, "нет такого инструмента"
+        clean = normalize_tool_args(name, args)
+        problems = validate_tool_args(spec, clean)
+        if problems:
+            msg = (
+                f"Ошибка аргументов инструмента {name}: " + "; ".join(problems) + ". "
+                f"Правильный формат: @@TOOL {{\"name\": \"{name}\", \"args\": {spec.args_example or '{}'}}}. "
+                "Исправь аргументы и вызови инструмент снова."
+            )
+            return msg, False, "неверные аргументы: " + problems[0][:60]
+        try:
+            result = spec.func(ctx, clean)
+        except ToolError as exc:
+            return f"Ошибка: {exc}", False, short_text(str(exc), 120)
+        except Exception as exc:  # noqa: BLE001
+            return f"Ошибка выполнения инструмента {name}: {exc}", False, f"внутренняя ошибка: {short_text(str(exc), 90)}"
+        if isinstance(result, tuple) and len(result) == 3:
+            return str(result[0]), bool(result[1]), str(result[2] or "")
+        if isinstance(result, tuple) and len(result) == 2:
+            return str(result[0]), bool(result[1]), ""
+        return ("" if result is None else str(result)), True, ""
 
     def add(
         self,
@@ -289,6 +458,9 @@ class ToolContext:
         self.processes: list[dict] = []
         self.plan: list[str] = []
         self.notes: list[str] = []
+        self.tests_ran = False
+        self.test_ok: bool | None = None
+        self.test_summary = ""
         self._mcp: list | None = None
         self._mcp_loaded = False
         self._browser = None
@@ -356,10 +528,24 @@ class ToolContext:
             return str(rel).replace("\\", "/")
 
     def touch(self, rel: str, action: str) -> None:
+        """Record a real file change; tracking always reflects the final state."""
         key = rel.replace("\\", "/")
-        bucket = {"created": self.created, "edited": self.edited, "deleted": self.deleted, "renamed": []}.get(action)
-        if bucket is not None and key not in bucket:
-            bucket.append(key)
+        if action == "created":
+            if key in self.deleted:
+                self.deleted.remove(key)
+            if key not in self.created:
+                self.created.append(key)
+        elif action == "edited":
+            if key in self.deleted:
+                self.deleted.remove(key)
+            if key not in self.edited:
+                self.edited.append(key)
+        elif action == "deleted":
+            for bucket in (self.created, self.edited):
+                if key in bucket:
+                    bucket.remove(key)
+            if key not in self.deleted:
+                self.deleted.append(key)
         if key not in self.changed:
             self.changed.append(key)
         self.emit(("file", key, action))
@@ -474,22 +660,53 @@ def t_read_file(ctx: ToolContext, a: dict):
     except (TypeError, ValueError):
         offset = 1
     try:
-        limit = int(a.get("limit") or 200)
+        limit = int(a.get("limit") or 400)
     except (TypeError, ValueError):
-        limit = 200
+        limit = 400
     offset = max(1, offset)
-    limit = max(1, min(limit, 1000))
+    if limit <= 0:
+        limit = MAX_READ_LINES  # whole remaining part, still split if huge
+    limit = min(limit, MAX_READ_LINES)
     if total == 0:
         return f"Файл {rel} пуст (0 строк, 0 байт)."
     if offset > total:
         raise ToolError(f"offset={offset} больше числа строк ({total}) в {rel}")
-    chunk = lines[offset - 1: offset - 1 + limit]
-    out = [f"Файл {rel}: строк {total}, байт {len(raw)}, язык {lang}"]
-    out.extend(f"{number:>5}| {line}" for number, line in enumerate(chunk, offset))
+    # Take lines one by one and also stop on the character budget, so one
+    # call never cuts the data silently. offset=shown_to+1 continues exactly.
+    char_cap = MAX_READ_CHARS
+    try:
+        if a.get("max_chars"):
+            char_cap = max(2000, min(int(a.get("max_chars")), MAX_READ_CHARS))
+    except (TypeError, ValueError):
+        char_cap = MAX_READ_CHARS
+    chunk: list[str] = []
+    used = 0
+    for number in range(offset, min(total, offset - 1 + limit) + 1):
+        line = lines[number - 1]
+        if chunk and used + len(line) + 12 > char_cap:
+            break
+        chunk.append(line)
+        used += len(line) + 12
+    out = [
+        f"Файл {rel}: всего строк {total}, байт {len(raw)}, язык {lang}. "
+        f"Ниже прочитаны строки {offset}–{offset - 1 + len(chunk)} из {total}."
+    ]
+    out.extend(f"{number:>6}| {line}" for number, line in enumerate(chunk, offset))
     shown_to = offset - 1 + len(chunk)
     if shown_to < total:
-        out.append(f"… ещё {total - shown_to} строк. Следующий вызов: read_file с offset={shown_to + 1}")
+        out.append(
+            f"ЧАСТИЧНО: файл прочитан частично, осталось {total - shown_to} строк. "
+            f"Следующий вызов: read_file path=\"{rel}\" offset={shown_to + 1} limit={limit}"
+        )
+    else:
+        out.append(f"Файл прочитан полностью: строки {offset}–{shown_to} из {total}.")
     return "\n".join(out)
+
+
+MAX_READ_LINES = 5000
+MAX_READ_CHARS = 60000
+MAX_READ_MANY_FILES = 20
+MAX_READ_MANY_CHARS = 80000
 
 
 def t_read_many(ctx: ToolContext, a: dict):
@@ -500,16 +717,26 @@ def t_read_many(ctx: ToolContext, a: dict):
         raise ToolError("Нужен список paths: [\"a.py\", \"b.py\"]")
     parts: list[str] = []
     total = 0
-    for rel in paths[:12]:
+    skipped: list[str] = []
+    for index, rel in enumerate(paths):
+        if index >= MAX_READ_MANY_FILES:
+            skipped = [str(p) for p in paths[index:]]
+            break
         try:
-            text = t_read_file(ctx, {"path": rel, "limit": 250})
+            remaining = max(1000, min(4000, MAX_READ_MANY_CHARS - total))
+            text = t_read_file(ctx, {"path": rel, "limit": 400, "max_chars": remaining})
         except ToolError as exc:
             text = f"Ошибка чтения {rel}: {exc}"
+        if total + len(text) > MAX_READ_MANY_CHARS and parts:
+            skipped = [str(p) for p in paths[index:]]
+            break
         parts.append(text)
         total += len(text)
-        if total > 14000:
-            parts.append("… (лимит вывода достигнут, остальные файлы пропущены)")
-            break
+    if skipped:
+        parts.append(
+            "Лимит одного ответа достигнут. Не прочитаны (прочитай отдельно через read_file): "
+            + ", ".join(skipped[:20])
+        )
     return "\n\n".join(parts)
 
 
@@ -598,13 +825,21 @@ def _write_text_file(ctx: ToolContext, rel: str, content: str) -> str:
         except (OSError, UnicodeDecodeError):
             old = ""
     ctx.snapshot(reln)
-    ctx.touch(reln, "edited" if existed else "created")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось записать {reln}: {exc}") from None
+    # Verify the real filesystem state before reporting success.
+    try:
+        written = path.is_file() and path.read_text(encoding="utf-8") == content
+    except OSError:
+        written = False
+    if not written:
+        ctx.file_done(reln, "файл не записан")
+        raise ToolError(f"После записи файл {reln} не совпадает с ожидаемым содержимым")
+    ctx.touch(reln, "edited" if existed else "created")
     ctx.file_done(reln)
     if existed:
         diff = codeintel.unified_diff(old, content, reln)
@@ -637,13 +872,16 @@ def t_write_file_base64(ctx: ToolContext, a: dict):
     reln = ctx.rel(rel)
     existed = path.is_file()
     ctx.snapshot(reln)
-    ctx.touch(reln, "edited" if existed else "created")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(raw)
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось записать {reln}: {exc}") from None
+    if not path.is_file() or path.stat().st_size != len(raw):
+        ctx.file_done(reln, "файл не записан")
+        raise ToolError(f"После записи файл {reln} отсутствует или имеет другой размер")
+    ctx.touch(reln, "edited" if existed else "created")
     ctx.file_done(reln)
     return f"Двоичный файл записан: {reln} ({len(raw)} байт)"
 
@@ -675,12 +913,19 @@ def t_edit_file(ctx: ToolContext, a: dict):
     new_text = text.replace(old, new) if a.get("replace_all") else text.replace(old, new, 1)
     reln = ctx.rel(rel)
     ctx.snapshot(reln)
-    ctx.touch(reln, "edited")
     try:
         path.write_text(new_text, encoding="utf-8")
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось записать {reln}: {exc}") from None
+    try:
+        written = path.read_text(encoding="utf-8") == new_text
+    except OSError:
+        written = False
+    if not written:
+        ctx.file_done(reln, "изменение не сохранилось")
+        raise ToolError(f"После изменения содержимое {reln} не изменилось")
+    ctx.touch(reln, "edited")
     ctx.file_done(reln)
     return f"Файл изменён: {reln}\n" + codeintel.unified_diff(text, new_text, reln)
 
@@ -705,12 +950,19 @@ def t_insert_lines(ctx: ToolContext, a: dict):
     new_text = "\n".join(lines)
     reln = ctx.rel(rel)
     ctx.snapshot(reln)
-    ctx.touch(reln, "edited")
     try:
         path.write_text(new_text, encoding="utf-8")
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось записать {reln}: {exc}") from None
+    try:
+        written = path.read_text(encoding="utf-8") == new_text
+    except OSError:
+        written = False
+    if not written:
+        ctx.file_done(reln, "вставка не сохранилась")
+        raise ToolError(f"После вставки содержимое {reln} не изменилось")
+    ctx.touch(reln, "edited")
     ctx.file_done(reln)
     return f"Вставлено строк: {len(ins)} в {reln} после строки {after}\n" + codeintel.unified_diff(text, new_text, reln)
 
@@ -733,12 +985,19 @@ def t_delete_lines(ctx: ToolContext, a: dict):
     new_text = "\n".join(lines)
     reln = ctx.rel(rel)
     ctx.snapshot(reln)
-    ctx.touch(reln, "edited")
     try:
         path.write_text(new_text, encoding="utf-8")
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось записать {reln}: {exc}") from None
+    try:
+        written = path.read_text(encoding="utf-8") == new_text
+    except OSError:
+        written = False
+    if not written:
+        ctx.file_done(reln, "удаление строк не сохранилось")
+        raise ToolError(f"После удаления строк содержимое {reln} не изменилось")
+    ctx.touch(reln, "edited")
     ctx.file_done(reln)
     return f"Удалены строки {start}-{end} из {reln}\n" + codeintel.unified_diff(text, new_text, reln)
 
@@ -752,12 +1011,15 @@ def t_delete_file(ctx: ToolContext, a: dict):
         raise ToolError("Это папка. Удалять папки нельзя — удаляй файлы по одному.")
     reln = ctx.rel(rel)
     ctx.snapshot(reln)
-    ctx.touch(reln, "deleted")
     try:
         path.unlink()
     except OSError as exc:
         ctx.file_done(reln, str(exc))
         raise ToolError(f"Не удалось удалить {reln}: {exc}") from None
+    if path.exists():
+        ctx.file_done(reln, "файл не удалён")
+        raise ToolError(f"Файл {reln} всё ещё существует после удаления")
+    ctx.touch(reln, "deleted")
     ctx.file_done(reln)
     return f"Файл удалён: {reln}"
 
@@ -771,6 +1033,8 @@ def t_mkdir(ctx: ToolContext, a: dict):
         path.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         raise ToolError(f"Не удалось создать папку {rel}: {exc}") from None
+    if not path.is_dir():
+        raise ToolError(f"Папка {rel} не создана")
     return f"Папка создана: {ctx.rel(rel)}"
 
 
@@ -783,18 +1047,42 @@ def t_rename_path(ctx: ToolContext, a: dict):
         raise ToolError(f"Файл не найден: {src_rel}")
     if dst.exists():
         raise ToolError(f"Цель уже существует: {dst_rel}")
-    if src.is_file():
-        ctx.snapshot(ctx.rel(src_rel))
-        ctx.touch(ctx.rel(dst_rel), "renamed")
+    s, d = ctx.rel(src_rel), ctx.rel(dst_rel)
+    was_file = src.is_file()
+    was_dir = src.is_dir()
+    if was_file:
+        ctx.snapshot(s)
+        ctx.snapshot(d)  # target did not exist; rollback must remove it
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         src.rename(dst)
     except OSError as exc:
+        if was_file:
+            ctx.file_done(d, str(exc))
         raise ToolError(f"Не удалось переименовать {src_rel} → {dst_rel}: {exc}") from None
-    if src.is_file():
-        ctx.file_done(ctx.rel(dst_rel))
-    s, d = ctx.rel(src_rel), ctx.rel(dst_rel)
+    if src.exists() or not dst.exists():
+        if was_file:
+            ctx.file_done(d, "переименование не выполнено")
+        raise ToolError(f"Переименование {s} → {d} не подтверждено файловой системой")
+    # The old path no longer exists: tracking must show the real state.
+    for bucket in (ctx.created, ctx.edited):
+        if s in bucket:
+            bucket.remove(s)
+    if s in ctx.deleted:
+        ctx.deleted.remove(s)
+    if s in ctx.changed:
+        ctx.changed.remove(s)
+    ctx.renamed = [(a, b) for a, b in ctx.renamed if a != s and b != s]
     ctx.renamed.append((s, d))
+    if was_file:
+        ctx.touch(d, "renamed")
+        ctx.file_done(d)
+    elif was_dir:
+        for item in sorted(dst.rglob("*")):
+            if item.is_file():
+                reln = item.relative_to(ctx.root).as_posix()
+                ctx.touch(reln, "renamed")
+                ctx.file_done(reln)
     return f"Переименовано: {s} → {d}"
 
 
@@ -810,19 +1098,32 @@ def t_copy_path(ctx: ToolContext, a: dict):
     try:
         dst.parent.mkdir(parents=True, exist_ok=True)
         if src.is_dir():
-            shutil.copytree(src, dst)
-            for item in sorted(dst.rglob("*")):
+            # Snapshot target paths before copying so rollback can remove them.
+            planned: list[Path] = []
+            for item in sorted(src.rglob("*")):
                 if item.is_file():
-                    reln = item.relative_to(ctx.root).as_posix()
+                    target = dst / item.relative_to(src)
+                    reln = target.relative_to(ctx.root).as_posix()
                     ctx.snapshot(reln)
-                    ctx.touch(reln, "created")
-                    ctx.file_done(reln)
+                    planned.append(target)
+            shutil.copytree(src, dst)
+            for target in planned:
+                if not target.is_file():
+                    raise ToolError(f"Копия файла не создана: {target}")
+                reln = target.relative_to(ctx.root).as_posix()
+                ctx.touch(reln, "created")
+                ctx.file_done(reln)
         else:
-            shutil.copy2(src, dst)
             reln = ctx.rel(dst_rel)
             ctx.snapshot(reln)
+            shutil.copy2(src, dst)
+            if not dst.is_file() or dst.stat().st_size != src.stat().st_size:
+                ctx.file_done(reln, "копия не создана")
+                raise ToolError(f"Копия файла не создана: {dst_rel}")
             ctx.touch(reln, "created")
             ctx.file_done(reln)
+    except ToolError:
+        raise
     except OSError as exc:
         raise ToolError(f"Не удалось скопировать {src_rel} → {dst_rel}: {exc}") from None
     return f"Скопировано: {ctx.rel(src_rel)} → {ctx.rel(dst_rel)}"
@@ -1205,8 +1506,11 @@ def t_run_tests(ctx: ToolContext, a: dict):
     command = str(a.get("command") or "").strip() or detect_test_command(ctx.root)
     timeout = int(a.get("timeout") or 300)
     timeout = max(5, min(timeout, 900))
+    ctx.tests_ran = True
     out, code, timed_out = _run_shell(ctx, command, timeout)
     report = parse_test_report(out)
+    ctx.test_ok = bool(code == 0 and not timed_out)
+    ctx.test_summary = f"$ {command} → код {code}" + (f", успешно {report['percent']}%" if report.get("percent") is not None else "")
     body = f"$ {command}\nexit_code: {code}\n{_truncate(out.strip(), 9000) or '(нет вывода)'}"
     if timed_out:
         body = f"Таймаут {timeout} с — тесты остановлены.\n" + body
@@ -1280,12 +1584,23 @@ def t_git_log(ctx: ToolContext, a: dict):
     return out
 
 
+def _git_head(ctx: ToolContext, rev: str = "HEAD") -> str:
+    code, out = _git(ctx, "rev-parse", "--verify", "-q", rev, timeout=15)
+    return out.splitlines()[0].strip() if code == 0 and out.strip() else ""
+
+
+def _git_branch_now(ctx: ToolContext) -> str:
+    code, out = _git(ctx, "rev-parse", "--abbrev-ref", "HEAD", timeout=15)
+    return out.strip() if code == 0 else ""
+
+
 def t_git_commit(ctx: ToolContext, a: dict):
     _need_repo(ctx)
     message = _req(a, "message")
     files = a.get("files")
     if isinstance(files, str):
         files = [files]
+    head_before = _git_head(ctx)
     if isinstance(files, list) and files:
         code, out = _git(ctx, "add", "--", *[str(f) for f in files])
     else:
@@ -1296,10 +1611,17 @@ def t_git_commit(ctx: ToolContext, a: dict):
     if code != 0 and "Please tell me who you are" in out:
         code, out = _git(ctx, "-c", "user.name=NanoCode", "-c", "user.email=nanocode@localhost", "commit", "-m", message)
     if code != 0 and "nothing to commit" in out.lower():
-        return "Коммит не создан: нет изменений для коммита."
+        return "Коммит не создан: нет изменений для коммита.", False, "нет изменений для коммита"
     if code != 0:
         raise ToolError(f"git commit не удался: {out[:600]}")
-    return out[:1500] or "Коммит создан."
+    head_after = _git_head(ctx)
+    if not head_after or head_after == head_before:
+        raise ToolError("git commit завершился без ошибки, но HEAD не изменился — коммит не создан")
+    code2, shown = _git(ctx, "log", "-1", "--format=%h %s")
+    subject = shown.strip() if code2 == 0 else ""
+    return (
+        f"Коммит создан и подтверждён git: {head_after[:12]} {subject}\n{out[:1200]}"
+    ).strip()
 
 
 def t_git_branch(ctx: ToolContext, a: dict):
@@ -1308,7 +1630,10 @@ def t_git_branch(ctx: ToolContext, a: dict):
     code, out = _git(ctx, "checkout", "-b", name)
     if code != 0:
         raise ToolError(f"Не удалось создать ветку {name}: {out[:400]}")
-    return f"Ветка создана и активна: {name}"
+    current = _git_branch_now(ctx)
+    if current != name:
+        raise ToolError(f"Ветка {name} не создана: активная ветка сейчас «{current or 'неизвестна'}»")
+    return f"Ветка создана и активна (подтверждено git): {current}"
 
 
 def t_git_checkout(ctx: ToolContext, a: dict):
@@ -1317,8 +1642,10 @@ def t_git_checkout(ctx: ToolContext, a: dict):
     code, out = _git(ctx, "checkout", name)
     if code != 0:
         raise ToolError(f"Не удалось переключиться на {name}: {out[:400]}")
-    return f"Активная ветка: {name}"
-
+    current = _git_branch_now(ctx)
+    if current != name and current != name.removeprefix("origin/"):
+        raise ToolError(f"Переключение не подтверждено git: активная ветка «{current or 'неизвестна'}»")
+    return f"Активная ветка (подтверждено git): {current}"
 def t_git_branches(ctx: ToolContext, a: dict):
     _need_repo(ctx)
     code, out = _git(ctx, "branch", "-a", "-v")
@@ -1328,7 +1655,7 @@ def t_git_branches(ctx: ToolContext, a: dict):
 def t_git_merge(ctx: ToolContext, a: dict):
     _need_repo(ctx)
     name = _req(a, "name")
-    code, out = _git(ctx, "merge", "--no-edit", name)
+    code, out = _git(ctx, "-c", "user.name=NanoCode", "-c", "user.email=nanocode@localhost", "merge", "--no-edit", name)
     if code != 0:
         code2, conflicts = _git(ctx, "diff", "--name-only", "--diff-filter=U")
         text = f"Слияние ветки {name} остановлено (конфликт или ошибка):\n{out[:1500]}"
@@ -1339,23 +1666,34 @@ def t_git_merge(ctx: ToolContext, a: dict):
                 "затем вызови git_commit — конфликт будет завершён."
             )
         return text, False, "конфликт слияния"
-    return f"Ветка {name} объединена.\n{out[:800]}", True, ""
+    check, _ = _git(ctx, "merge-base", "--is-ancestor", name, "HEAD", timeout=15)
+    if check != 0:
+        return f"git merge сообщил об успехе, но ветка {name} не входит в HEAD — слияние не подтверждено.", False, "слияние не подтверждено"
+    head = _git_head(ctx)
+    return f"Ветка {name} объединена (подтверждено git), HEAD {head[:12]}.\n{out[:800]}", True, ""
 
 
 def t_git_init(ctx: ToolContext, a: dict):
     code, out = _git(ctx, "init")
     if code != 0:
         raise ToolError(f"git init не удался: {out[:400]}")
-    return f"Git-репозиторий инициализирован в {ctx.root}.\n{out[:300]}"
+    code2, check = _git(ctx, "rev-parse", "--is-inside-work-tree", timeout=15)
+    if code2 != 0 or check.strip() != "true":
+        raise ToolError("git init не подтверждён: папка не стала git-репозиторием")
+    return f"Git-репозиторий инициализирован и подтверждён в {ctx.root}.\n{out[:300]}"
 
 
 def t_git_revert(ctx: ToolContext, a: dict):
     _need_repo(ctx)
     commit = _req(a, "commit")
-    code, out = _git(ctx, "revert", "--no-edit", commit)
+    head_before = _git_head(ctx)
+    code, out = _git(ctx, "-c", "user.name=NanoCode", "-c", "user.email=nanocode@localhost", "revert", "--no-edit", commit)
     if code != 0:
         raise ToolError(f"git revert не удался: {out[:500]}")
-    return f"Коммит {commit} отменён.\n{out[:600]}"
+    head_after = _git_head(ctx)
+    if not head_after or head_after == head_before:
+        raise ToolError("git revert не изменил HEAD — откат не подтверждён")
+    return f"Коммит {commit} отменён (подтверждено git, HEAD {head_after[:12]}).\n{out[:600]}"
 
 
 def t_git_show(ctx: ToolContext, a: dict):
@@ -1719,13 +2057,30 @@ def t_rollback(ctx: ToolContext, a: dict):
 
 
 # ----------------------------------------------------------------- subagents
+SUBAGENT_ROLE_NAMES = (
+    "developer", "analyst", "tester", "debugger", "reviewer", "security",
+    "architect", "documenter", "researcher",
+)
+
+
+def _subagent_role(value: Any) -> str:
+    role = str(value or "developer").strip().lower()
+    if role not in SUBAGENT_ROLE_NAMES:
+        raise ToolError(
+            f"Неизвестная роль субагента: «{role}». Доступные роли: " + ", ".join(SUBAGENT_ROLE_NAMES)
+        )
+    return role
+
+
 def t_subagent(ctx: ToolContext, a: dict):
     if ctx.run_subagent is None:
         raise ToolError("Субагенты недоступны в этом контексте.")
-    role = str(a.get("role") or "developer").strip()
+    role = _subagent_role(a.get("role"))
     task = _req(a, "task")
     context = str(a.get("context") or "")
     result = ctx.run_subagent(role, task, context)
+    if isinstance(result, str) and "ошибка запуска" in result:
+        return result, False, "ошибка субагента"
     return result
 
 
@@ -1737,8 +2092,8 @@ def t_subagents_parallel(ctx: ToolContext, a: dict):
         raise ToolError('Нужен список tasks: [{"role":"tester","task":"..."}]')
     clean = []
     for item in tasks[:6]:
-        if isinstance(item, dict):
-            clean.append((str(item.get("role") or "developer"), str(item.get("task") or ""), str(item.get("context") or "")))
+        if isinstance(item, dict) and str(item.get("task") or "").strip():
+            clean.append((_subagent_role(item.get("role")), str(item.get("task") or ""), str(item.get("context") or "")))
     if not clean:
         raise ToolError("Пустой список задач для субагентов.")
     results: list[tuple[int, str]] = []

@@ -840,6 +840,7 @@ def stream_chat(
     on_notice=None,
     max_tokens: int = 1200,
     temperature: float = 0.4,
+    on_finish=None,
 ) -> tuple[str, bool]:
     """Stream an OpenAI-compatible chat completion.
 
@@ -971,6 +972,14 @@ def stream_chat(
             raw = resp.read()
             data = json.loads(raw.decode("utf-8", "replace"))
             text = _extract_content(data, label)
+            if on_finish is not None:
+                try:
+                    choices = data.get("choices") if isinstance(data, dict) else None
+                    finish = choices[0].get("finish_reason") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+                    if finish:
+                        on_finish(str(finish))
+                except Exception:
+                    pass
             on_delta(text)
             return text, False
         while True:
@@ -1000,6 +1009,11 @@ def stream_chat(
                 choices = data.get("choices") if isinstance(data, dict) else None
                 if not isinstance(choices, list) or not choices:
                     continue
+                if on_finish is not None and isinstance(choices[0], dict) and choices[0].get("finish_reason"):
+                    try:
+                        on_finish(str(choices[0].get("finish_reason")))
+                    except Exception:
+                        pass
                 delta = choices[0].get("delta") if isinstance(choices[0], dict) else None
                 if isinstance(delta, dict):
                     piece = delta.get("content")
