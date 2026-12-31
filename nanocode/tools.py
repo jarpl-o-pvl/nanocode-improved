@@ -636,7 +636,8 @@ def _kill_group(proc) -> None:
 
 
 def _shell(command: str) -> list[str]:
-    return ["bash", "-lc", command] if shutil.which("bash") else ["sh", "-c", command]
+    from .utils import shell_for_command
+    return shell_for_command(command)
 
 
 # ------------------------------------------------------------- file reading

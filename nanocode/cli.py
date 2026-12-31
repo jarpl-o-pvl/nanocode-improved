@@ -56,7 +56,7 @@ from .repl import (
     print_pool,
 )
 from .ui import Console, Thinking
-from .utils import short
+from .utils import short, shell_for_command
 from .websearch import SearchError, search_web_checked
 from .workflow import InstallWorkflow
 
@@ -934,7 +934,7 @@ def _cmd_run(args: argparse.Namespace, _cfg: Config) -> int:
     if not command:
         con.error("Укажите команду: nanocode run python3 main.py")
         return 2
-    shell = ["bash", "-lc", command] if shutil.which("bash") else ["sh", "-c", command]
+    shell = shell_for_command(command)
     try:
         completed = subprocess.run(shell, cwd=str(ws.root))
     except OSError as exc:

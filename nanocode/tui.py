@@ -53,7 +53,7 @@ from .installer import Installer
 from .mascot import CAT_FRAMES, CAT_STATES
 from .websearch import SearchError, search_web_checked
 from .ui import system_status
-from .utils import short
+from .utils import short, shell_for_command
 
 GREETINGS = (
     "Привет! Что создадим сегодня?",
@@ -853,6 +853,11 @@ class NanoTUI:
         self._changed_files: set[str] = set()
         self._cat_override: str | None = None
         self._cat_until = 0.0
+        self._intro_active = False
+        self._intro_start = 0.0
+        self._intro_text = ""
+        self._outro_active = False
+        self._outro_start = 0.0
         self.pool_state = "Проверка…" if self.pool is None else "● Online"
         self.context_window: int | None = None
         self.model_provider = "N/A"
@@ -878,6 +883,17 @@ class NanoTUI:
         self.chat_scroll = 0
         self.chat_auto = True
         self.dirty_chat = True
+        # New-chat mascot intro animation (does not change the mascot sprite).
+        hour = time.localtime().tm_hour
+        if hour < 12:
+            self._intro_text = "Доброе утро"
+        elif hour < 18:
+            self._intro_text = "Уже день?"
+        else:
+            self._intro_text = "Доброй ночи"
+        self._intro_active = True
+        self._intro_start = time.time()
+        self._outro_active = False
 
     @property
     def chat(self) -> dict:
@@ -1119,6 +1135,10 @@ class NanoTUI:
         if looks_like_install(text) and self.ai_mode != "downloader":
             self.modal = {"type": "whattodo", "question": text, "index": 0}
             return
+        if getattr(self, "_intro_active", False):
+            self._intro_active = False
+            self._outro_active = True
+            self._outro_start = time.time()
         self._follow_bottom()
         self._add_message("user", text)
         self._answer(text)
@@ -1878,7 +1898,7 @@ class NanoTUI:
         proc = None
         try:
             proc = subprocess.Popen(
-                ["bash", "-lc", cmd] if shutil.which("bash") else ["sh", "-c", cmd],
+                shell_for_command(cmd),
                 cwd=str(self.workspace.root), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 stdin=subprocess.DEVNULL, text=True, start_new_session=True,
             )
@@ -3641,6 +3661,50 @@ class NanoTUI:
             start = max(0, max_scroll - self.chat_scroll)
         for i, (text, style) in enumerate(lines[start:start + chat_h]):
             self._put(chat_top + i, 1, text, self._style_attr(style))
+        # New-chat mascot intro animation (overlay, does not touch other animations).
+        if getattr(self, "_intro_active", False):
+            now = time.time()
+            elapsed = now - self._intro_start
+            duration = 0.9
+            t = min(1.0, elapsed / duration)
+            ease = 1.0 - (1.0 - t) ** 3
+            mascot_w, mascot_h = 16, 7
+            center_x = max(1, (w // 2) - (mascot_w // 2))
+            start_y = chat_top + chat_h - mascot_h
+            end_y = chat_top + max(0, (chat_h - mascot_h) // 2)
+            my = int(start_y + (end_y - start_y) * ease)
+            if 0 <= my < h:
+                self._render_cat(my, center_x)
+            # Typing greeting appears after the mascot starts to land.
+            text_start = 0.35
+            if elapsed >= text_start:
+                full = getattr(self, "_intro_text", "")
+                chars = min(len(full), int((elapsed - text_start) * 18))
+                shown = full[:chars]
+                if shown:
+                    ty = end_y + mascot_h + 1
+                    tx = max(1, (w // 2) - (len(shown) // 2))
+                    if 0 <= ty < h:
+                        self._put(ty, tx, shown, self._attr("accent", curses.A_BOLD))
+        # Outro: mascot jumps back after the first message.
+        if getattr(self, "_outro_active", False):
+            now = time.time()
+            elapsed = now - self._outro_start
+            duration = 0.8
+            t = min(1.0, elapsed / duration)
+            ease = 1.0 - (1.0 - t) ** 3
+            mascot_w, mascot_h = 16, 7
+            center_x = max(1, (w // 2) - (mascot_w // 2))
+            end_x = w - mascot_w - 2
+            end_y = h - mascot_h - 4
+            start_x = center_x
+            start_y = chat_top + max(0, (chat_h - mascot_h) // 2)
+            mx = int(start_x + (end_x - start_x) * ease)
+            my = int(start_y + (end_y - start_y) * ease)
+            if 0 <= my < h and 0 <= mx < w:
+                self._render_cat(my, mx)
+            if t >= 1.0:
+                self._outro_active = False
         # click on a message copies its text
         for s, e, mi in getattr(self, "_display_spans", []):
             if e < start or s >= start + chat_h:

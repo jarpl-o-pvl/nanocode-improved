@@ -46,6 +46,16 @@ nanocode
 
 На Termux скрипт сам ставит NanoCode в `$PREFIX` (`/data/data/com.termux/files/usr`), который уже в PATH. Пакеты ставятся через `pkg install` (`nanocode pkg <имя>` или `/pkg`), Python-пакеты — `nanocode pkg --pip <имя>`, Node.js-пакеты — `nanocode pkg --npm <имя>`. Для Node.js: `pkg install nodejs`. Если `curl` не установлен, `install.sh` скачает архив через Python.
 
+### Windows
+
+В терминале Windows (PowerShell) одной командой:
+
+```powershell
+irm https://raw.githubusercontent.com/jarpl-o-pvl/nanocode-improved/main/install.ps1 | iex
+```
+
+Или скачайте `install.bat` и запустите двойным кликом. Затем откройте новый терминал и запустите `nanocode`. Команды с shell адаптированы под `cmd` (если нет `bash` в PATH).
+
 Скрипт `install.sh` лежит в корне репозитория. Его можно скачать и запустить вручную, а также задать каталог установки: `NANOCODE_PREFIX=/opt/nanocode sh install.sh`.
 
 ### Arch Linux: pacman и paru

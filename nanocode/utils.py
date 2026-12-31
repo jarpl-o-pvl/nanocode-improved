@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import sys
 import unicodedata
 from typing import Any
 
@@ -121,6 +123,15 @@ def extract_json_object(text: str) -> dict[str, Any]:
                         break
 
     raise ValueError("в ответе модели нет корректного JSON-объекта")
+
+
+def shell_for_command(command: str) -> list[str]:
+    """Return a shell invocation that works on the current platform."""
+    if shutil.which("bash"):
+        return ["bash", "-lc", command]
+    if sys.platform == "win32":
+        return ["cmd", "/c", command]
+    return ["sh", "-c", command]
 
 
 def mask_secret(value: str | None) -> str:
