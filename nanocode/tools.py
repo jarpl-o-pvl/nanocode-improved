@@ -27,7 +27,7 @@ from typing import Any, Callable
 from . import codeintel
 from . import mcp as mcp_mod
 from . import skills as skills_mod
-from .browser import fetch as browser_fetch
+from .browser import ensure_chromium, ensure_playwright, fetch as browser_fetch
 from .config import Config
 from .files import Workspace, WorkspaceError
 from .github import GitHubClient, GitHubError, collect_workspace_files
@@ -95,6 +95,7 @@ REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
     "github_create_repo": ("name",), "github_push": ("message",),
     "github_create_pr": ("title", "head"), "github_get": ("path",),
     "web_search": ("query",), "web_fetch": ("url",), "browser_open": ("url",),
+    "browser_check": ("url",),
     "browser_click": ("selector",), "browser_fill": ("selector",),
     "remember": ("text",), "recall": ("query",), "use_skill": ("name",),
     "save_skill": ("name", "content"), "rollback": ("id",),
@@ -1832,28 +1833,158 @@ def t_web_fetch(ctx: ToolContext, a: dict):
     return f"{data.get('title') or url}\nURL: {url}\n\n{data.get('text') or '(пусто)'}"
 
 
+def _browser_launch_hint(exc: Exception) -> str:
+    text = str(exc)
+    if "shared libraries" in text or "libglib" in text:
+        if sys.platform.startswith("linux"):
+            return (
+                " Не хватает системных библиотек для Chromium. "
+                "На CachyOS/Arch: sudo pacman -S --needed glib2 nss nspr atk at-spi2-atk at-spi2-core "
+                "cups libdrm libxkbcommon libxcomposite libxdamage libxrandr mesa alsa-lib pango cairo. "
+                "На Debian/Ubuntu: sudo playwright install-deps chromium."
+            )
+    return ""
+
+
 def _browser_page(ctx: ToolContext):
     if ctx._browser is None:
+        ok, detail = ensure_playwright(emit=ctx.emit)
         try:
             from playwright.sync_api import sync_playwright  # type: ignore
-        except Exception:
+        except Exception as exc:
+            message = detail or str(exc)
             raise ToolError(
-                "Браузерный инструмент недоступен: Playwright не установлен. "
-                "Установи: pip install playwright && playwright install chromium. "
-                "Для чтения текста страницы работает web_fetch."
+                "Playwright не установлен, и автоустановка не удалась: "
+                f"{message[-800:]}. Для чтения текста страницы работает web_fetch."
             ) from None
         pw = sync_playwright().start()
         try:
             browser = pw.chromium.launch(headless=True)
-            page = browser.new_page(viewport={"width": 1280, "height": 900})
-        except Exception as exc:
+        except Exception as first_exc:
             try:
                 pw.stop()
             except Exception:
                 pass
-            raise ToolError(f"Не удалось запустить браузер: {exc}. Установи: playwright install chromium") from None
+            missing_libs = "shared libraries" in str(first_exc) or "libglib" in str(first_exc)
+            if missing_libs:
+                raise ToolError(
+                    f"Не удалось запустить браузер: {str(first_exc)[:700]}."
+                    f"{_browser_launch_hint(first_exc)}"
+                ) from None
+            ok_chr, detail_chr = ensure_chromium(emit=ctx.emit)
+            if not ok_chr:
+                hint = ""
+                if sys.platform.startswith("linux"):
+                    hint = " На Linux может понадобиться: playwright install-deps chromium."
+                raise ToolError(
+                    f"Не удалось запустить браузер: {str(first_exc)[:500]}. "
+                    f"Автоустановка Chromium не удалась: {detail_chr[-800:]}.{hint}"
+                ) from None
+            pw = sync_playwright().start()
+            try:
+                browser = pw.chromium.launch(headless=True)
+            except Exception as exc:
+                try:
+                    pw.stop()
+                except Exception:
+                    pass
+                raise ToolError(
+                    f"Не удалось запустить браузер: {str(exc)[:700]}.{_browser_launch_hint(exc)}"
+                ) from None
+        page = browser.new_page(viewport={"width": 1280, "height": 900})
         ctx._browser = (pw, browser, page)
     return ctx._browser[2]
+
+
+def _new_browser_page(ctx: ToolContext):
+    _browser_page(ctx)
+    return ctx._browser[1].new_page(viewport={"width": 1280, "height": 900})
+
+
+def t_browser_check(ctx: ToolContext, a: dict):
+    url = _req(a, "url")
+    check = _new_browser_page(ctx)
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    failed_requests: list[str] = []
+    check.on("console", lambda m: console_errors.append(str(getattr(m, "text", m))[:300]) if getattr(m, "type", "") == "error" else None)
+    check.on("pageerror", lambda e: page_errors.append(str(e)[:300]))
+    check.on("requestfailed", lambda r: failed_requests.append(
+        f"{getattr(r, 'method', 'GET')} {getattr(r, 'url', '')} — {getattr(r, 'failure', '') or 'ошибка сети'}"
+    ))
+    status = None
+    try:
+        try:
+            resp = check.goto(url, timeout=30000, wait_until="load")
+        except Exception as exc:
+            raise ToolError(f"Не удалось открыть {url}: {exc}") from None
+        try:
+            check.wait_for_load_state("networkidle", timeout=5000)
+        except Exception:
+            pass
+        status = getattr(resp, "status", None) if resp is not None else None
+        title = check.title()
+        final_url = check.url
+        try:
+            body = check.inner_text("body")
+        except Exception:
+            body = ""
+        try:
+            broken = check.evaluate(
+                "() => Array.from(document.images)"
+                ".filter(i => !i.complete || i.naturalWidth === 0)"
+                ".map(i => i.currentSrc || i.src).slice(0, 20)"
+            )
+        except Exception:
+            broken = []
+        try:
+            counts = check.evaluate(
+                "() => ({links: document.querySelectorAll('a').length, "
+                "buttons: document.querySelectorAll('button').length, "
+                "inputs: document.querySelectorAll('input,textarea,select').length})"
+            )
+        except Exception:
+            counts = {}
+    finally:
+        try:
+            check.close()
+        except Exception:
+            pass
+    broken = [str(x) for x in (broken or [])]
+    lines = [
+        f"Проверка страницы: {final_url}",
+        f"HTTP-статус: {status if status is not None else 'нет ответа'}",
+        f"Заголовок: {title or '(пусто)'}",
+    ]
+    if isinstance(counts, dict) and counts:
+        lines.append(
+            f"Элементы: ссылок {counts.get('links', 0)}, кнопок {counts.get('buttons', 0)}, "
+            f"полей {counts.get('inputs', 0)}"
+        )
+    lines.append(f"Текст: {len(body)} символов")
+    if body.strip():
+        lines.append("Начало текста: " + re.sub(r"\s+", " ", body.strip())[:400])
+    if broken:
+        lines.append(f"Битые картинки ({len(broken)}): " + ", ".join(broken[:10]))
+    else:
+        lines.append("Битые картинки: нет")
+    if page_errors:
+        lines.append(f"Ошибки JS ({len(page_errors)}): " + " | ".join(page_errors[:5]))
+    else:
+        lines.append("Ошибки JS: нет")
+    if console_errors:
+        lines.append(f"Ошибки консоли ({len(console_errors)}): " + " | ".join(console_errors[:5]))
+    else:
+        lines.append("Ошибки консоли: нет")
+    if failed_requests:
+        lines.append(f"Неудачные запросы ({len(failed_requests)}): " + " | ".join(failed_requests[:5]))
+    ok = (status is None or status < 400) and not page_errors
+    reason = ""
+    if status is not None and status >= 400:
+        reason = f"HTTP {status}"
+    elif page_errors:
+        reason = "ошибки JS на странице"
+    return "\n".join(lines), ok, reason
 
 
 def t_browser_open(ctx: ToolContext, a: dict):
@@ -2201,7 +2332,8 @@ def build_registry(*, include_subagents: bool = True, include_plugins: bool = Tr
     # web and browser
     spec("web_search", "Ищу в интернете: {query}", "веб-поиск с источниками", t_web_search, "⊕", "web", '{"query":"...","max_results":5}', "web")
     spec("web_fetch", "Открываю страницу: {url}", "скачать страницу и извлечь текст", t_web_fetch, "⊕", "web", '{"url":"https://..."}', "web")
-    spec("browser_open", "Открываю в браузере: {url}", "открыть страницу в headless-браузере (Playwright)", t_browser_open, "◉", "browser", '{"url":"http://localhost:3000"}', "web")
+    spec("browser_open", "Открываю в браузере: {url}", "открыть страницу в headless-браузере (Playwright ставится автоматически)", t_browser_open, "◉", "browser", '{"url":"http://localhost:3000"}', "web")
+    spec("browser_check", "Проверяю страницу в браузере: {url}", "открыть в Playwright и проверить HTTP-статус, ошибки JS/консоли, битые картинки", t_browser_check, "◉", "browser", '{"url":"http://localhost:3000"}', "web")
     spec("browser_click", "Нажимаю на элемент {selector}", "клик по CSS-селектору", t_browser_click, "◉", "browser", '{"selector":"button"}', "web")
     spec("browser_fill", "Заполняю поле {selector}", "ввести текст в поле", t_browser_fill, "◉", "browser", '{"selector":"input","value":"..."}', "web")
     spec("browser_press", "Нажимаю клавишу {key}", "нажатие клавиши в браузере", t_browser_press, "◉", "browser", '{"key":"Enter"}', "web")

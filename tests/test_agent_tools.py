@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -733,6 +734,151 @@ class TuiAgentEventsTests(unittest.TestCase):
             self.assertTrue(card["done"])
             self.assertTrue(card["files"][0]["done"])
             self.assertEqual(card["title"], "Files created")
+
+
+class BrowserPlaywrightTests(BaseTmp):
+    def test_ensure_playwright_installs_when_missing(self):
+        from nanocode import browser as browser_mod
+        events = []
+        state = {"installed": False}
+        cmds = []
+
+        def fake_run(cmd, timeout):
+            cmds.append(cmd)
+            if "pip" in cmd and "playwright" in cmd:
+                state["installed"] = True
+            return True, "ok"
+
+        with mock.patch.object(browser_mod, "playwright_installed", side_effect=lambda: state["installed"]), \
+                mock.patch.object(browser_mod, "_run", side_effect=fake_run):
+            ok, detail = browser_mod.ensure_playwright(emit=events.append)
+        self.assertTrue(ok)
+        self.assertEqual(detail, "ok")
+        self.assertEqual(cmds[0][1:4], ["-m", "pip", "install"])
+        self.assertIn("--target", cmds[0])
+        self.assertIn("playwright", cmds[0])
+        self.assertTrue(any(e[0] == "status" and "устанавливаю" in e[1] for e in events))
+
+    def test_ensure_chromium_downloads_browser(self):
+        from nanocode import browser as browser_mod
+        events = []
+        cmds = []
+
+        def fake_run(cmd, timeout):
+            cmds.append(cmd)
+            return True, "downloaded"
+
+        with mock.patch.object(browser_mod, "_run", side_effect=fake_run):
+            ok, _detail = browser_mod.ensure_chromium(emit=events.append)
+        self.assertTrue(ok)
+        self.assertEqual(cmds[0][1:], ["-m", "playwright", "install", "chromium"])
+        self.assertTrue(any(e[0] == "status" and "Chromium" in e[1] for e in events))
+
+    def test_browser_page_installs_chromium_and_retries_after_launch_error(self):
+        from nanocode import tools as tools_mod
+
+        class FakePage:
+            pass
+
+        class FakeBrowser:
+            def new_page(self, viewport=None):
+                return FakePage()
+
+        attempts = {"n": 0}
+
+        class Chromium:
+            def launch(self, headless=True):
+                attempts["n"] += 1
+                if attempts["n"] == 1:
+                    raise RuntimeError("Executable doesn't exist")
+                return FakeBrowser()
+
+        class PW:
+            def __init__(self):
+                self.chromium = Chromium()
+                self.stopped = False
+
+            def stop(self):
+                self.stopped = True
+
+        class Sync:
+            def start(self):
+                return PW()
+
+        pw_pkg = types.ModuleType("playwright")
+        fake_mod = types.ModuleType("playwright.sync_api")
+        fake_mod.sync_playwright = lambda: Sync()
+        pw_pkg.sync_api = fake_mod
+        pw_pkg.__path__ = []
+        ctx = self.ctx()
+        with mock.patch.dict(sys.modules, {"playwright": pw_pkg, "playwright.sync_api": fake_mod}), \
+                mock.patch.object(tools_mod, "ensure_playwright", return_value=(True, "")), \
+                mock.patch.object(tools_mod, "ensure_chromium", return_value=(True, "chromium installed")) as ensure:
+            page = tools_mod._browser_page(ctx)
+            self.assertIsInstance(page, FakePage)
+            ensure.assert_called_once()
+        ctx.close()
+
+    def test_browser_check_reports_status_errors_and_broken_images(self):
+        from nanocode import tools as tools_mod
+
+        class Response:
+            status = 200
+
+        class FakeCheck:
+            url = "http://127.0.0.1:3000/"
+
+            def __init__(self):
+                self.handlers = {}
+                self.closed = False
+
+            def on(self, event, fn):
+                self.handlers[event] = fn
+
+            def goto(self, url, timeout=None, wait_until=None):
+                self.handlers["console"](types.SimpleNamespace(type="error", text="ReferenceError: x is not defined"))
+                self.handlers["requestfailed"](types.SimpleNamespace(
+                    method="GET", url="http://127.0.0.1:3000/missing.js", failure="net::ERR_ABORTED"
+                ))
+                return Response()
+
+            def wait_for_load_state(self, state, timeout=None):
+                pass
+
+            def title(self):
+                return "Demo"
+
+            def inner_text(self, selector):
+                return "Hello page"
+
+            def evaluate(self, script):
+                if "document.images" in script:
+                    return ["http://127.0.0.1:3000/broken.png"]
+                return {"links": 2, "buttons": 1, "inputs": 3}
+
+            def close(self):
+                self.closed = True
+
+        class FakeBrowser:
+            def __init__(self):
+                self.page = FakeCheck()
+
+            def new_page(self, viewport=None):
+                return self.page
+
+        ctx = self.ctx()
+        browser = FakeBrowser()
+        ctx._browser = (types.SimpleNamespace(stop=lambda: None), browser, FakeCheck())
+        with mock.patch.object(tools_mod, "_browser_page", return_value=ctx._browser[2]):
+            out, ok, reason = tools_mod.t_browser_check(ctx, {"url": "http://127.0.0.1:3000/"})
+        self.assertTrue(ok, reason)
+        self.assertIn("HTTP-статус: 200", out)
+        self.assertIn("Заголовок: Demo", out)
+        self.assertIn("Ошибки консоли (1)", out)
+        self.assertIn("Неудачные запросы (1)", out)
+        self.assertIn("Битые картинки (1)", out)
+        self.assertTrue(browser.page.closed)
+        self.assertIsNotNone(self.reg.get("browser_check"))
 
 
 if __name__ == "__main__":
