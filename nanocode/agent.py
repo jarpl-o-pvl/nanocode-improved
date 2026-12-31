@@ -93,6 +93,17 @@ _RFL_CALL_RE = re.compile(
     re.DOTALL,
 )
 _BARE_PARAM_RE = re.compile(r"^\s*name\s*=\s*\"[A-Za-z_][A-Za-z0-9_.-]*\"")
+_BARE_PARAM_INLINE_RE = re.compile(r"name\s*=\s*\"[A-Za-z_][A-Za-z0-9_.-]*\"")
+_CODE_REQUEST_RE = re.compile(
+    r"(?i)(?:\b(?:покажи|покажите|выведи|выведите|пришли|пришлите|напиши|напишите|скинь|скиньте|дай|дайте|"
+    r"show|print|send|give|paste|display|write)\b.{0,50}\b(?:код|code|скрипт|script|исходник|source|"
+    r"файл|file|команды|command|содержимое|content)\b"
+    r"|\b(?:код|code|исходник|source)\b.{0,25}\b(?:в\s+чат|целиком|полностью|сюда|here|in\s+chat)\b)"
+)
+_FAKE_ACTION_RE = re.compile(
+    r"(?i)(?:✓|✔|файл[ыа]?\s+создан|создан[аоы]?\s+файл|задача\s+завершен|files?\s+created|"
+    r"запускаю\s+субагент|смотрю\s+проект|начинаю\s+по-настоящему|приступаю\s+к)\b"
+)
 _RFL_SIGNAL_RE = re.compile(
     r"<\s*/?\s*" + r"(?:rfl\s*:\s*[A-Za-z_][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*\s*:\s*parameter)"
     r"\b[^>]*>|^\s*name\s*=\s*\"[A-Za-z_][A-Za-z0-9_.-]*\"",
@@ -123,19 +134,39 @@ AGENT_RULES = """
 - Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
 - Для независимых подзадач используй субагентов: subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно.
 - Никогда не пиши в ответе XML-теги вызова инструментов (<tool_call>, <function_call>, <rfl:parameter> и подобные) и не вставляй код вызова инструмента в чат. Вызов инструмента — только строка @@TOOL.
+- Не выводи исходный код, содержимое файлов, патчи и длинные команды в чат. Пиши код только в файлы через write_file/edit_file. В чате — короткий отчёт. Исключение: пользователь прямо попросил показать код.
+- Не имитируй действия: не пиши «запускаю», «смотрю проект», «файл создан», «задача завершена», если инструмент реально не выполнялся. Каждое действие — реальный вызов инструмента и его результат.
 - На простой вопрос отвечай коротко обычным текстом, без вызова инструментов.
 """
 
 
 class AgentStreamFilter:
-    """Hide tool-call lines and file block bodies from the visible answer."""
+    """Hide tool-call lines, file block bodies and code blocks from the visible answer."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, hide_code: bool = True) -> None:
         self._buffer = ""
         self._in_file = False
         self._in_fence = False
         self._in_tool_tag = False
         self._rfl_depth = 0
+        self._bare_hidden = False
+        self._in_code = False
+        self.hide_code = hide_code
+
+    @staticmethod
+    def _looks_like_answer(line: str) -> bool:
+        """True for a normal sentence that ends a leaked parameter block."""
+        text = (line or "").strip()
+        if not text or len(text) > 400:
+            return False
+        if not text[0].isalpha() or not text[0].isupper():
+            return False
+        if not re.search(r"[.!?…:]$", text):
+            return False
+        if re.search(r'[=(){}\[\]"\'<>|&`$\\/]', text):
+            return False
+        letters = len(re.findall(r"[A-Za-zА-Яа-яЁё]", text))
+        return letters >= max(1, int((len(text) - 1) * 0.6))
 
     def _strip_rfl(self, line: str) -> str:
         """Remove <rfl:...> tool tags and everything inside <rfl:parameter>."""
@@ -158,8 +189,27 @@ class AgentStreamFilter:
         line = self._strip_rfl(line)
         if self._rfl_depth > 0:
             return None
+        if self._bare_hidden:
+            if _BARE_PARAM_INLINE_RE.search(line):
+                line = line[: _BARE_PARAM_INLINE_RE.search(line).start()]
+            elif _RFL_CLOSE_RE.search(line):
+                self._bare_hidden = False
+                line = _RFL_TAG_RE.sub("", line)
+            elif self._looks_like_answer(line):
+                self._bare_hidden = False
+            else:
+                return None
+            if not line.strip():
+                return None
         if _BARE_PARAM_RE.match(line):
+            self._bare_hidden = True
             return None
+        inline = _BARE_PARAM_INLINE_RE.search(line)
+        if inline:
+            line = line[: inline.start()].rstrip()
+            self._bare_hidden = True
+            if not line.strip():
+                return None
         stripped = line.strip()
         match = _LEGACY_RE.match(stripped)
         if match:
@@ -171,12 +221,17 @@ class AgentStreamFilter:
             return None
         if self._in_file:
             return None
-        if stripped.startswith("```tool"):
-            self._in_fence = True
-            return None
         if self._in_fence:
             if stripped.startswith("```"):
                 self._in_fence = False
+            return None
+        if stripped.startswith("```tool"):
+            self._in_fence = True
+            return None
+        if stripped.startswith("```") and self.hide_code:
+            self._in_code = not self._in_code
+            return None
+        if self._in_code:
             return None
         if self._in_tool_tag:
             if _XML_TAG_CLOSE_RE.search(line):
@@ -220,9 +275,9 @@ class AgentStreamFilter:
         return shown or ""
 
 
-def strip_tool_lines(text: str) -> str:
-    """Remove tool-call lines from a finished answer."""
-    filt = AgentStreamFilter()
+def strip_tool_lines(text: str, *, hide_code: bool = True) -> str:
+    """Remove tool-call lines and unrequested code blocks from a finished answer."""
+    filt = AgentStreamFilter(hide_code=hide_code)
     out = filt.feed(text or "") + filt.flush()
     return re.sub(r"\n{3,}", "\n\n", out).strip()
 
@@ -601,6 +656,11 @@ _ACTION_TASK_RE = re.compile(
     r"create|make|build|fix|add|delete|remove|rename|write|implement|run|install|update|edit|refactor|"
     r"test|check|move|copy|debug|deploy)\b)"
 )
+_PROMISE_ANY_RE = re.compile(
+    r"(?i)(?:^|[.!?—–\-\n,]\s*|\s)(?:сейчас\s+|сначала\s+|дальше\s+|теперь\s+)?"
+    r"(?:запускаю|начинаю|приступаю|смотрю|изучаю|читаю|создаю|пишу|сделаю|создам|изменю|исправлю|"
+    r"проверю|запущу|выполняю|пишу\s+файл)\b"
+)
 _PROMISE_RE = re.compile(
     r"(?im)^\s*(?:[-*•>]\s*)?(?:\*\*)?(?:сейчас\s+|дальше\s+|теперь\s+)?"
     r"(?:запускаю|начинаю|приступаю|приступаю к|выполняю|сделаю|создам|изменю|исправлю|удалю|добавлю|"
@@ -622,7 +682,7 @@ def _looks_premature(text: str) -> bool:
     text = (text or "").strip()
     if not text:
         return False
-    if not _PROMISE_RE.search(text):
+    if not (_PROMISE_RE.search(text) or _PROMISE_ANY_RE.search(text)):
         return False
     if _DONE_RE.search(text):
         return False
@@ -688,6 +748,7 @@ class AgentRunner:
         self.history = list(history or [])
         self.cancel = cancel
         self._emit_fn = emit or (lambda ev: None)
+        self._hide_code = True
         self.approve = approve
         self.allow_dangerous = allow_dangerous
         self.max_steps = max(0, int(max_steps))
@@ -783,11 +844,14 @@ class AgentRunner:
     def _on_response(self, resp) -> None:
         self._active_resp = resp
 
+    def _visible(self, text: str) -> str:
+        return strip_tool_lines(text, hide_code=self._hide_code)
+
     def _chat(self, messages: list[dict], on_visible: Callable[[str], None]) -> str:
         self._last_finish_reason = None
         if self._chat_fn is not None:
             raw = str(self._chat_fn(list(messages)) or "")
-            filt = AgentStreamFilter()
+            filt = AgentStreamFilter(hide_code=self._hide_code)
             visible = filt.feed(raw) + filt.flush()
             if visible:
                 on_visible(visible)
@@ -797,7 +861,7 @@ class AgentRunner:
             raise AIError("Модель не выбрана и пул моделей недоступен.")
         temperature, max_tokens = mode_params(self.ai_mode)
         max_tokens = max(2400, int(max_tokens))
-        filt = AgentStreamFilter()
+        filt = AgentStreamFilter(hide_code=self._hide_code)
 
         def on_delta(chunk: str) -> None:
             visible = filt.feed(chunk)
@@ -1186,6 +1250,7 @@ class AgentRunner:
     ) -> dict[str, Any]:
         started = time.time()
         self._stopped = False
+        self._hide_code = not bool(_CODE_REQUEST_RE.search(question or ""))
         self._all_visible = ""
         self.exec_log = []
         self._fail_sigs = {}
@@ -1229,7 +1294,9 @@ class AgentRunner:
         verified = False
         verification_info: dict = {}
         verification_issues: list[str] = []
-        action_task = bool(_ACTION_TASK_RE.search(question or ""))
+        action_task = bool(_ACTION_TASK_RE.search(question or "")) or bool(
+            re.search(r"(?i)(?:ничего\s+не\s+сдела|не\s+сделал|переделай|запусти\s+субагент)", question or "")
+        )
         try:
             step = 0
             while True:
@@ -1272,7 +1339,7 @@ class AgentRunner:
                 else:
                     self._op_done(think, True, "Размышления завершены")
                 if self._stopped or (self.cancel is not None and self.cancel.is_set()) or not (raw or "").strip():
-                    final_text = strip_tool_lines(raw or "")
+                    final_text = self._visible(raw or "")
                     if self._stopped or (self.cancel is not None and self.cancel.is_set()):
                         stop_reason = stop_reason or "остановлено пользователем"
                     break
@@ -1306,11 +1373,11 @@ class AgentRunner:
                                 repeated_fail = True
                     tool_ok_total += round_ok
                     if self._stopped:
-                        final_text = strip_tool_lines(self._all_visible)
+                        final_text = self._visible(self._all_visible)
                         break
                     if not final_text:
                         # Remember the latest visible text in case the next round fails.
-                        final_text = strip_tool_lines(self._all_visible)
+                        final_text = self._visible(self._all_visible)
                     if round_ok or len(ctx.changed) > changed_before:
                         no_progress = 0
                     else:
@@ -1334,22 +1401,23 @@ class AgentRunner:
                     messages = self._compress(messages)
                     continue
                 # No tool calls: the model wants to finish. Check it is real.
-                visible = strip_tool_lines(raw)
-                if not visible.strip() and format_nudges < 2 and (
+                visible = self._visible(raw)
+                leaked_format = bool(
                     _TOOL_TAG_RE.search(raw or "")
                     or _RFL_SIGNAL_RE.search(raw or "")
                     or TOOL_PREFIX in (raw or "")
                     or "```tool" in (raw or "")
-                ):
+                )
+                if leaked_format and format_nudges < 2:
                     format_nudges += 1
                     messages.append({"role": "assistant", "content": raw})
                     messages.append({
                         "role": "user",
                         "content": (
-                            "Не пиши вызов инструмента в чате, XML-тегами (<tool_call> и подобными) "
-                            "или блоком кода. Вызывай инструмент одной строкой: "
-                            "@@TOOL {\"name\": \"имя\", \"args\": {...}}. Если инструмент не нужен — "
-                            "ответь пользователю обычным текстом."
+                            "Не пиши вызов инструмента в чате, XML-тегами (<tool_call>, <rfl:parameter> "
+                            "и подобными), обрывками name=\"...\" или блоком кода. Вызывай инструмент одной "
+                            "строкой: @@TOOL {\"name\": \"имя\", \"args\": {...}}. "
+                            "Если инструмент не нужен — ответь пользователю обычным текстом."
                         ),
                     })
                     continue
@@ -1365,7 +1433,8 @@ class AgentRunner:
                         ),
                     })
                     continue
-                if action_task and not ctx.changed and tool_ok_total == 0:
+                fake_claim = bool(_FAKE_ACTION_RE.search(visible or ""))
+                if (action_task or fake_claim or leaked_format) and not ctx.changed and tool_ok_total == 0:
                     if _looks_refusal(visible):
                         final_text = visible
                         ok = True
@@ -1426,7 +1495,7 @@ class AgentRunner:
                 if "остановлено пользователем" in stop_reason:
                     if self._all_visible.strip():
                         self._emit(("delta", "\n\n*Остановлено пользователем.*\n"))
-                    final_text = final_text or strip_tool_lines(self._all_visible)
+                    final_text = final_text or self._visible(self._all_visible)
                 else:
                     if final_text.strip():
                         final_text = final_text.rstrip() + "\n\n" + note
@@ -1460,7 +1529,7 @@ class AgentRunner:
         except Exception:
             pass
         if not final_text.strip():
-            final_text = strip_tool_lines(self._all_visible)
+            final_text = self._visible(self._all_visible)
         return {
             "text": final_text,
             "steps": steps,

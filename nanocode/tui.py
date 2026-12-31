@@ -1308,11 +1308,12 @@ class NanoTUI:
             files: list[str] = []
             deleted: list[str] = []
             errors: list[str] = []
-            from .agent import AgentStreamFilter
+            from .agent import AgentStreamFilter, _CODE_REQUEST_RE
 
+            hide_code = not bool(_CODE_REQUEST_RE.search(question or ""))
             for round_no in range(3):
                 stream_filter = StreamFileFilter()
-                hide_tool_calls = AgentStreamFilter()
+                hide_tool_calls = AgentStreamFilter(hide_code=hide_code)
 
                 def on_delta(chunk: str) -> None:
                     visible = stream_filter.feed(chunk)

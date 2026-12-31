@@ -735,7 +735,7 @@ class AgentAuditTests(BaseTmp):
         ctx = self.ctx(run_subagent=lambda role, task, context="": f"ran {role}")
         out, ok, _ = self.reg.execute(ctx, "subagent", {"role": "hacker", "task": "x"})
         self.assertFalse(ok)
-        for role in ("developer", "tester", "debugger", "reviewer", "security", "architect", "documenter", "researcher"):
+        for role in ("developer", "analyst", "tester", "debugger"):
             self.assertIn(role, out)
         out, ok, _ = self.reg.execute(ctx, "subagent", {"role": "tester", "task": "x"})
         self.assertTrue(ok, out)
@@ -816,19 +816,7 @@ class ParallelSubagentTests(BaseTmp):
 
 
 # ------------------------------------ 8. no limits, new subagent roles, fixes
-LISTED_SUBAGENT_ROLES = (
-    "web_search", "deep_research", "multi_search", "fact_checker", "source_finder",
-    "news_search", "academic_search", "answer_finder", "github_search", "code_search",
-    "stackoverflow", "library_finder", "framework_search", "bug_search",
-    "documentation_search", "implementation_finder", "website_explorer", "page_search",
-    "link_explorer", "website_comparison", "site_structure", "browser_research",
-    "pdf_search", "file_search", "download_finder", "version_finder", "license_checker",
-    "alternative_finder", "tutorial_finder", "search_validator", "agent_coordinator",
-    "agent_supervisor", "data_collector", "context_provider", "task_dispatcher",
-    "progress_monitor", "agent_communication", "task_enforcer", "result_merger",
-    "agent_recovery", "priority_manager", "instruction_distributor", "agent_evaluator",
-    "parallel_execution", "main_context",
-)
+LISTED_SUBAGENT_ROLES = ("developer", "analyst", "tester", "debugger")
 
 
 class UnlimitedAndSubagentRolesTests(BaseTmp):
@@ -844,15 +832,16 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
             self.assertIn(role, tools.SUBAGENT_ROLE_NAMES, role)
             self.assertIn(role, ROLE_INFO, role)
             self.assertNotEqual(role_title(role), role)
-        self.assertGreaterEqual(len(SUBAGENT_ROLES), 54)
+        self.assertEqual(set(SUBAGENT_ROLES), set(LISTED_SUBAGENT_ROLES))
+        self.assertEqual(len(SUBAGENT_ROLES), 4)
         self.assertEqual(len(set(SUBAGENT_ROLES.values())), len(SUBAGENT_ROLES))
 
     def test_role_title_is_shown_in_thinking_label(self):
         spec = self.reg.get("subagent")
-        label = tools.format_label(spec, {"role": "web_search", "task": "найди Breguet 14"})
-        self.assertEqual(label, "Запускаю субагента Web Search Agent: найди Breguet 14")
-        label2 = tools.format_label(self.reg.get("subagents"), {"tasks": [{"role": "fact_checker", "task": "проверь факт"}]})
-        self.assertEqual(label2, "Запускаю субагента Fact Checker Agent: проверь факт")
+        label = tools.format_label(spec, {"role": "analyst", "task": "изучи проект"})
+        self.assertEqual(label, "Запускаю субагента Analyst Agent: изучи проект")
+        label2 = tools.format_label(self.reg.get("subagents"), {"tasks": [{"role": "tester", "task": "проверь тесты"}]})
+        self.assertEqual(label2, "Запускаю субагента Tester Agent: проверь тесты")
 
     def test_no_step_or_time_limit_by_default(self):
         runner = self.make_runner(lambda m: "ok")
@@ -886,7 +875,7 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
             if "Твоя роль:" in messages[0]["content"]:
                 return "Отчёт: факты найдены."
             if len(messages) == 2:
-                return '@@TOOL {"name": "subagent", "args": {"role": "web_search", "task": "найди факты"}}'
+                return '@@TOOL {"name": "subagent", "args": {"role": "analyst", "task": "найди факты"}}'
             seen.append(messages[-1]["content"])
             return "Готово: субагент нашёл факты."
 
@@ -896,12 +885,12 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
         self.assertTrue(result["ok"], result)
         self.assertIn((1, 0, 0), created)
         self.assertTrue(any(e["tool"] == "subagent" and e["ok"] for e in result["log"]))
-        self.assertTrue(seen and "Web Search Agent" in seen[0])
+        self.assertTrue(seen and "Analyst Agent" in seen[0])
 
     def test_parallel_subagents_accept_more_than_six_tasks(self):
         seen: list[str] = []
         ctx = self.ctx(run_subagent=lambda role, task, context="": (seen.append(role) or f"ok {role}"))
-        tasks = [{"role": "web_search", "task": f"задача {i}"} for i in range(10)]
+        tasks = [{"role": "analyst", "task": f"задача {i}"} for i in range(10)]
         out, ok, _ = self.reg.execute(ctx, "subagents", {"tasks": tasks})
         self.assertTrue(ok, out)
         self.assertEqual(len(seen), 10)
@@ -1012,6 +1001,58 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
             self.assertNotIn(junk, joined)
         self.assertIn("Привет", result["text"])
         self.assertTrue(any("XML" in text for text in seen))
+
+    def test_bare_name_leaks_inline_and_multiline_are_hidden(self):
+        raw = (
+            'Согласен, начинаю. Сначала смотрю проект.name="project_map"\n'
+            'name="list_dir"\n'
+            'name="path" string="true"/home/user/racer\n'
+            'name="command"\nEOF\nnode --check /tmp/game.js && echo "JS_SYNTAX_OK"\nname="timeout"15\n'
+            "Готово: проверил."
+        )
+        visible = strip_tool_lines(raw)
+        self.assertIn("Сначала смотрю проект.", visible)
+        self.assertIn("Готово: проверил.", visible)
+        for junk in ("name=", "project_map", "list_dir", "racer", "EOF", "node --check", "timeout", "JS_SYNTAX"):
+            self.assertNotIn(junk, visible)
+
+    def test_code_blocks_are_hidden_unless_user_asks_for_code(self):
+        reply = "Сделал.\n```python\nprint('secret code')\n```\nФайл готов."
+        self.assertNotIn("secret code", strip_tool_lines(reply))
+        self.assertIn("secret code", strip_tool_lines(reply, hide_code=False))
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return reply
+
+        hidden = self.make_runner(chat, max_steps=2).run("сделай файл")
+        self.assertNotIn("secret code", hidden["text"])
+        self.assertIn("Файл готов.", hidden["text"])
+        shown = self.make_runner(chat, max_steps=2).run("покажи код")
+        self.assertIn("secret code", shown["text"])
+
+    def test_fake_action_claim_without_tools_is_not_accepted(self):
+        replies = [
+            'name="update_plan"\nname="steps"["сделать игру"]\nСначала смотрю проект и запускаю субагентов.',
+            "Задача завершена. Файл создан.",
+            "Не могу выполнить: инструменты недоступны.",
+        ]
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return replies[min(len(seen) - 1, len(replies) - 1)]
+
+        events: list[tuple] = []
+        runner = self.make_runner(chat, emit=events.append, max_steps=8)
+        result = runner.run("сделай игру")
+        joined = "".join(ev[1] for ev in events if ev and ev[0] == "delta")
+        self.assertNotIn("name=", joined)
+        self.assertNotIn("update_plan", joined)
+        self.assertTrue(any("вызов инструмента" in text for text in seen))
+        self.assertTrue(any("ни одна операция инструментов" in text for text in seen))
+        self.assertIn("Не могу выполнить", result["text"])
 
     def test_continuation_is_capped_and_stops_without_growth(self):
         calls = {"n": 0}
