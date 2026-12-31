@@ -564,7 +564,7 @@ def _cmd_providers(_args: argparse.Namespace, cfg: Config) -> int:
     con.line("  nanocode key cerebras    — Cerebras (бесплатный тариф)")
     con.line("  nanocode key github      — GitHub токен (GitHub Models и доступ к GitHub)")
     con.line("  Ollama на 127.0.0.1:11434 — локальные бесплатные модели")
-    con.line("  Без ключа — одна анонимная бесплатная модель Pollinations")
+    con.line("  Без ключа — Pollinations и десятки бесплатных моделей других открытых шлюзов")
     states = []
     for name, field in (
         ("OpenRouter", "openrouter_api_key"),

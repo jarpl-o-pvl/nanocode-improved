@@ -64,14 +64,100 @@ KILO_MODELS = (
 )
 HORDE_BASE = "https://oai.aihorde.net/v1"
 HORDE_MODEL = "koboldcpp/L3-8B-Stheno-v3.2"
+HORDE_HEADERS = {"Authorization": "Bearer 0000000000"}
+
+# Keyless free chat models from public OpenAI-compatible gateways.
+# No key, no signup. Each model was called for real without a key.
+# (label, base_url, headers, model ids)
+KEYLESS_SOURCES: tuple[tuple[str, str, dict[str, str], tuple[str, ...]], ...] = (
+    (
+        "Free.ai",
+        "https://api.free.ai/v1",
+        {},
+        (
+            "auto", "auto-coding", "auto-reasoning", "auto-fast", "auto-chat",
+            "qwen7b", "qwen3-8b", "qwen-coder", "qwen3-coder", "mistral",
+            "qwen-vl", "qwen25-vl", "deepseek-r1", "deepseek-r1-7b",
+        ),
+    ),
+    (
+        "Kilo Gateway",
+        KILO_BASE,
+        {},
+        (
+            "kilo-auto/free", "upstage/solar-mini-4-5-free", "~recursive/flint-latest:free",
+            "recursive/flint-v1.1:free", "liquid/lfm-3-1.7b:free", "particle-ai/particle-1:free",
+            "nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3.5-lightning:free",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free", "openrouter/free",
+        ),
+    ),
+    ("APIsFreeLLM", "https://api.apisfreellm.com/v1", {}, ("free-ai",)),
+    ("OVHcloud", "https://oai.endpoints.kepler.ai.cloud.ovh.net/v1", {}, ("Qwen3.8-27B",)),
+    ("LLM7", "https://api.llm7.io/v1", {}, ("gemma4:31b", "default")),
+    (
+        "AI Horde",
+        HORDE_BASE,
+        HORDE_HEADERS,
+        (
+            "koboldcpp/Llama-3.2-3B-Instruct", "Qwen/Qwen3.8-Flash-Next", "Qwen/Qwen4-35B-A3B",
+            "koboldcpp/gemma-4-E4B-it", "lmstudio/Qwen3.5-9B", "koboldcpp/Qwen3.5-4B",
+            "koboldcpp/L3-8B-Stheno-v3.2", "koboldcpp/L3-8B-Stheno-v3.4-Q4_K_M",
+            "koboldcpp/L3-8B-Lunaris-v1.i1-IQ4_XS", "koboldcpp/L3-8B-Lunaris-v1.i1-Q4_K_M",
+            "koboldcpp/Llama-3.2-3B-Instruct-Q4_K_M", "koboldcpp/Llama-3-Lumimaid-8B-v0.1",
+            "koboldcpp/mini-magnum-12b-v1.1", "koboldcpp/Qwen2.5-1.5B-Instruct",
+            "koboldcpp/Qwen3-0.6B", "koboldcpp/Qwen3.5-0.8B-Q4_0",
+            "koboldcpp/Qwen3.5-35B-A3B-heretic-v2", "koboldcpp/Qwen3-8B",
+            "koboldcpp/Qwen_Qwen3-0.6B-IQ4_XS", "koboldcpp/anemic-test-smollm2-135m",
+            "koboldcpp/koboldcpp", "koboldcpp/G4-MeroMero-26B-A4B-it-uncensored-heretic",
+            "koboldcpp/TheDrummer_Orion-26B-A4B-v1-IQ4_XS",
+            "koboldcpp/debug-Gemma-4-E2B-it-ARA-Abliterated.i1",
+            "koboldcpp/Gemma-4-E4B-it-ARA-Abliterated.i1",
+            "koboldcpp/Gemma-4-E4B-Uncensored-HauhauCS-Aggressive-Q2_K_P",
+            "koboldcpp/RPBizkit-Gemma4-v2-26B-A4B",
+            "koboldcpp/Synchopate-Qwen4-35B-A3B-Abliterated-MaxQ-16GB",
+        ),
+    ),
+)
+
+
+def _build_keyless_models() -> tuple[dict[str, tuple[str, str, dict[str, str]]], list[str]]:
+    """Map model id -> (label, base_url, headers), interleaved across sources."""
+    models: dict[str, tuple[str, str, dict[str, str]]] = {}
+    order: list[str] = []
+    longest = max(len(source[3]) for source in KEYLESS_SOURCES)
+    for index in range(longest):
+        for label, base, headers, names in KEYLESS_SOURCES:
+            if index >= len(names):
+                continue
+            model = names[index]
+            if model in models:
+                continue
+            models[model] = (label, base, headers)
+            order.append(model)
+    return models, order
+
+
+KEYLESS_MODELS, KEYLESS_MODEL_ORDER = _build_keyless_models()
+
+
+def keyless_model_items() -> list[tuple[str, str]]:
+    """Return (model, source label) for every keyless free model."""
+    return [(model, KEYLESS_MODELS[model][0]) for model in KEYLESS_MODEL_ORDER]
+
+
+def keyless_route(model: str) -> ModelRoute | None:
+    info = KEYLESS_MODELS.get(model)
+    if info is None:
+        return None
+    return ModelRoute("keyless", model, info[1])
 
 
 def keyless_fallbacks() -> list[tuple[str, str, str, dict[str, str]]]:
-    """Return (label, url, model, headers) for keyless backup text providers."""
-    result: list[tuple[str, str, str, dict[str, str]]] = [
-        ("Kilo Gateway", f"{KILO_BASE}/chat/completions", model, {}) for model in KILO_MODELS
-    ]
-    result.append(("AI Horde", f"{HORDE_BASE}/chat/completions", HORDE_MODEL, {"Authorization": "Bearer 0000000000"}))
+    """Return (label, url, model, headers) for all keyless free models."""
+    result: list[tuple[str, str, str, dict[str, str]]] = []
+    for model in KEYLESS_MODEL_ORDER:
+        label, base, headers = KEYLESS_MODELS[model]
+        result.append((label, f"{base}/chat/completions", model, dict(headers)))
     return result
 
 
@@ -484,12 +570,56 @@ class PollinationsProvider(ChatProvider):
                         label=fb_label,
                         headers=fb_headers,
                         payload=fb_payload,
-                        timeout=timeout or self.timeout,
+                        timeout=min(timeout or self.timeout, 20.0),
                     )
                     return _extract_content(data, fb_label)
                 except AIError:
                     continue
             raise first_error
+
+
+class KeylessProvider(ChatProvider):
+    """Keyless free models from several public OpenAI-compatible gateways."""
+
+    name = "keyless"
+    label = "Бесплатные ИИ (без ключа)"
+    anonymous = True
+
+    def __init__(self, timeout: float = 45.0) -> None:
+        self.timeout = timeout
+
+    def list_models(self, timeout: float | None = None) -> list[str]:
+        return list(KEYLESS_MODEL_ORDER)
+
+    def chat(
+        self,
+        model: str,
+        messages: list[dict[str, str]],
+        *,
+        max_tokens: int = 512,
+        temperature: float = 0.2,
+        timeout: float | None = None,
+    ) -> str:
+        info = KEYLESS_MODELS.get(model)
+        if info is None:
+            raise AIError(f"Бесплатная модель без ключа не найдена: {model}")
+        label, base, headers = info
+        payload = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "max_tokens": max_tokens,
+        }
+        if "kilo" in base:
+            payload["reasoning"] = {"exclude": True}
+        data = _json_request(
+            f"{base}/chat/completions",
+            label=label,
+            headers=dict(headers),
+            payload=payload,
+            timeout=timeout or self.timeout,
+        )
+        return _extract_content(data, label)
 
 
 class OllamaProvider(ChatProvider):
@@ -649,6 +779,7 @@ PROVIDER_LABELS: dict[str, str] = {
     "mistral": "Mistral",
     "cerebras": "Cerebras",
     "github_models": "GitHub Models",
+    "keyless": "Бесплатные ИИ (без ключа)",
 }
 
 
@@ -677,10 +808,21 @@ def route_from_spec(config: Config, spec: str) -> ModelRoute:
         head, tail = spec.split(":", 1)
         if head in PROVIDER_LABELS and tail:
             provider, model = head, tail
-    return ModelRoute(provider, model, provider_base(config, provider))
+    base = provider_base(config, provider)
+    if provider == "keyless":
+        info = KEYLESS_MODELS.get(model)
+        if info is not None:
+            base = info[1]
+    return ModelRoute(provider, model, base)
 
 
-def _stream_target(config: Config, provider: str) -> tuple[str, dict[str, str]]:
+def _stream_target(config: Config, route: ModelRoute) -> tuple[str, dict[str, str]]:
+    provider = route.provider
+    if provider == "keyless":
+        info = KEYLESS_MODELS.get(route.model)
+        if info is None:
+            raise AIError(f"Бесплатная модель без ключа не найдена: {route.model}")
+        return f"{info[1]}/chat/completions", dict(info[2])
     if provider == "openrouter":
         if not config.openrouter_api_key:
             raise AIError("Ключ OpenRouter не задан. Откройте /settings → API ключ.")
@@ -850,7 +992,7 @@ def stream_chat(
     """
     provider = route.provider
     model = route.model
-    url, headers = _stream_target(config, provider)
+    url, headers = _stream_target(config, route)
     if provider == "pollinations":
         messages = fit_messages(messages, POLLINATIONS_SAFE_CHARS)
         max_tokens = min(max_tokens, POLLINATIONS_MAX_TOKENS)
@@ -863,8 +1005,10 @@ def stream_chat(
         "max_tokens": max_tokens,
         "stream": True,
     }
+    if provider == "keyless" and "kilo" in url:
+        base_payload["reasoning"] = {"exclude": True}
     label = provider_label(provider)
-    # Backup keyless routes (only used when Pollinations fails).
+    # Backup keyless routes (only used when the primary route fails).
     candidates: list[tuple[str, str, dict[str, str], dict[str, Any], bool]] = [
         (label, url, headers, base_payload, True)
     ]
@@ -875,6 +1019,22 @@ def stream_chat(
             if "kilo" in fb_url:
                 fb_payload["reasoning"] = {"exclude": True}
             candidates.append((fb_label, fb_url, fb_headers, fb_payload, False))
+    elif provider == "keyless":
+        for fallback_model in KEYLESS_MODEL_ORDER:
+            if fallback_model == model:
+                continue
+            fb_label, fb_base, fb_headers = KEYLESS_MODELS[fallback_model]
+            fb_payload = dict(base_payload)
+            fb_payload["model"] = fallback_model
+            if "kilo" in fb_base:
+                fb_payload["reasoning"] = {"exclude": True}
+            candidates.append((fb_label, f"{fb_base}/chat/completions", dict(fb_headers), fb_payload, False))
+        if getattr(config, "pollinations_enabled", True):
+            poll_payload = dict(base_payload)
+            poll_payload["model"] = "openai-fast"
+            poll_payload["messages"] = fit_messages(messages, POLLINATIONS_SAFE_CHARS)
+            poll_payload["max_tokens"] = min(int(poll_payload.get("max_tokens", 600)), POLLINATIONS_MAX_TOKENS)
+            candidates.append(("Pollinations", f"{config.pollinations_base}/openai", {}, poll_payload, False))
 
     accum = ""
     stopped = False
@@ -894,9 +1054,9 @@ def stream_chat(
             method="POST",
         )
 
-    def open_stream(c_url: str, c_headers: dict[str, str], c_payload: dict[str, Any], c_label: str):
+    def open_stream(c_url: str, c_headers: dict[str, str], c_payload: dict[str, Any], c_label: str, c_timeout: float):
         try:
-            return urlopen(build_request(c_url, c_headers, c_payload), timeout=max(10, config.request_timeout))
+            return urlopen(build_request(c_url, c_headers, c_payload), timeout=c_timeout)
         except HTTPError as exc:
             raise _http_error(exc, c_label) from None
         except (URLError, TimeoutError, socket.timeout, OSError) as exc:
@@ -907,9 +1067,10 @@ def stream_chat(
         active = None
         for idx, (c_label, c_url, c_headers, c_payload, is_primary) in enumerate(candidates):
             waits = 0
+            c_timeout = max(10, config.request_timeout) if is_primary else max(8.0, min(float(config.request_timeout), 20.0))
             while active is None:
                 try:
-                    resp = open_stream(c_url, c_headers, c_payload, c_label)
+                    resp = open_stream(c_url, c_headers, c_payload, c_label, c_timeout)
                     active = (c_label, c_url, c_headers, c_payload)
                     break
                 except AIError as err:
@@ -917,7 +1078,7 @@ def stream_chat(
                     # advertised pause instead of failing the request.
                     if (
                         is_primary
-                        and err.status in (402, 429)
+                        and err.status == 429
                         and err.retry_after is not None
                         and err.retry_after <= 90
                         and waits < 2
@@ -937,7 +1098,7 @@ def stream_chat(
                         c_payload["messages"] = compact
                         c_payload["max_tokens"] = min(int(c_payload.get("max_tokens", 600)), 600)
                         try:
-                            resp = open_stream(c_url, c_headers, c_payload, c_label)
+                            resp = open_stream(c_url, c_headers, c_payload, c_label, c_timeout)
                             active = (c_label, c_url, c_headers, c_payload)
                             break
                         except AIError as retry_err:
@@ -949,7 +1110,10 @@ def stream_chat(
             if active is not None:
                 break
             if is_primary and idx + 1 < len(candidates) and on_notice is not None and not cancel.is_set():
-                on_notice("Pollinations недоступен — переключаюсь на резервный бесплатный ИИ…")
+                if provider == "pollinations":
+                    on_notice("Pollinations недоступен — переключаюсь на резервный бесплатный ИИ…")
+                else:
+                    on_notice(f"{label}: модель недоступна — переключаюсь на резервную бесплатную модель…")
         if active is None:
             unique_errors = list(dict.fromkeys(errors))
             shown = unique_errors[:1] + unique_errors[-2:]
@@ -1070,6 +1234,7 @@ def default_providers(config: Config) -> dict[str, ChatProvider]:
             timeout=max(config.request_timeout, 60),
             api_key=getattr(config, "pollinations_api_key", None),
         )
+        providers["keyless"] = KeylessProvider(timeout=min(max(config.request_timeout, 20), 45))
     return providers
 
 
@@ -1144,6 +1309,16 @@ def discover_pool(
         except AIError:
             pass  # Local Ollama is optional and usually not running.
 
+    keyless = providers.get("keyless")
+    if isinstance(keyless, KeylessProvider) and config.pollinations_enabled:
+        group = build_group()
+        for model_name in keyless.list_models():
+            route = keyless_route(model_name)
+            if route is not None:
+                add(group, route, keyless)
+        if group:
+            groups.append(group)
+
     ordered: list[tuple[ModelRoute, ChatProvider]] = []
     if groups:
         longest = max(len(group) for group in groups)
@@ -1211,6 +1386,9 @@ __all__ = [
     "GeminiProvider",
     "GitHubModelsProvider",
     "GroqProvider",
+    "KEYLESS_MODELS",
+    "KEYLESS_MODEL_ORDER",
+    "KeylessProvider",
     "MistralProvider",
     "ModelRoute",
     "OllamaProvider",
@@ -1223,6 +1401,9 @@ __all__ = [
     "discover_pool",
     "filter_free_openrouter_models",
     "fit_messages",
+    "keyless_fallbacks",
+    "keyless_model_items",
+    "keyless_route",
     "POLLINATIONS_MAX_TOKENS",
     "POLLINATIONS_PROMPT_CHARS",
     "provider_base",

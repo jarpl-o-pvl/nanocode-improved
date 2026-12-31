@@ -5,6 +5,11 @@ from nanocode.ai import (
     AIError,
     AIPool,
     AIWorker,
+    KEYLESS_MODELS,
+    KEYLESS_MODEL_ORDER,
+    KeylessProvider,
+    default_providers,
+    keyless_fallbacks,
     CerebrasProvider,
     GeminiProvider,
     GitHubModelsProvider,
@@ -316,6 +321,47 @@ class PollinationsLimitTests(unittest.TestCase):
         )
         self.assertLessEqual(payload["max_tokens"], POLLINATIONS_MAX_TOKENS)
         self.assertEqual(payload["messages"][-1]["content"], "создай игру змейка")
+
+
+class KeylessModelsTests(unittest.TestCase):
+    def test_at_least_50_unique_keyless_models(self):
+        self.assertGreaterEqual(len(KEYLESS_MODEL_ORDER), 50)
+        self.assertEqual(len(set(KEYLESS_MODEL_ORDER)), len(KEYLESS_MODEL_ORDER))
+        self.assertEqual(len(KEYLESS_MODELS), len(KEYLESS_MODEL_ORDER))
+        self.assertEqual(len(keyless_fallbacks()), len(KEYLESS_MODEL_ORDER))
+
+    def test_route_from_spec_keyless_uses_source_base(self):
+        cfg = Config()
+        route = route_from_spec(cfg, "keyless:qwen-coder")
+        self.assertEqual(route.provider, "keyless")
+        self.assertEqual(route.model, "qwen-coder")
+        self.assertEqual(route.base_url, "https://api.free.ai/v1")
+        route = route_from_spec(cfg, "keyless:nvidia/nemotron-3.5-lightning:free")
+        self.assertEqual(route.base_url, "https://ai-gateway.kilo.ai/api/v1")
+
+    def test_discover_pool_uses_keyless_models_without_keys(self):
+        cfg = Config(
+            openrouter_api_key=None,
+            pollinations_enabled=True,
+            ollama_base="http://127.0.0.1:1",
+            request_timeout=2,
+        )
+        pool = discover_pool(cfg, default_providers(cfg))
+        self.assertEqual(len(pool.workers), 10)
+        self.assertTrue(all(w.route.provider == "keyless" for w in pool.workers))
+        self.assertEqual(pool.unique_model_count, 10)
+        self.assertNotIn("pollinations:openai-fast", [w.route.id for w in pool.workers])
+        fallback_ids = [route.id for route, _ in pool.fallback]
+        self.assertIn("pollinations:openai-fast", fallback_ids)
+        self.assertGreaterEqual(len(fallback_ids), 50)
+
+
+class DisabledPollinationsKeepsKeylessOffTest(unittest.TestCase):
+    def test_keyless_not_added_when_pollinations_disabled(self):
+        cfg = Config(openrouter_api_key="test-key", pollinations_enabled=False)
+        providers = default_providers(cfg)
+        self.assertNotIn("keyless", providers)
+        self.assertNotIn("pollinations", providers)
 
 
 if __name__ == "__main__":

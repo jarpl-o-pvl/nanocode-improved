@@ -2374,6 +2374,12 @@ class NanoTUI:
             del OpenAICompatProvider
         except Exception:
             pass
+        try:
+            from .ai import keyless_model_items
+            for model, label in keyless_model_items():
+                items.append((f"keyless:{model}", f"{label} · {model} (без ключа)"))
+        except Exception:
+            pass
         items.append(("pollinations:openai-fast", "Pollinations · openai-fast (без ключа)"))
         self.q.put(("models", items, notes))
 

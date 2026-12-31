@@ -230,6 +230,58 @@ class KeylessFallbackTests(unittest.TestCase):
             backup.server_close()
 
 
+class _BrokenHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args):  # pragma: no cover - silence test output
+        pass
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        self.rfile.read(length)
+        body = json.dumps({"error": {"message": "model is busy"}}).encode()
+        self.send_response(500)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class KeylessStreamFallbackTests(unittest.TestCase):
+    def test_keyless_stream_switches_to_next_keyless_model(self):
+        broken = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BrokenHandler)
+        backup = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BackupStreamHandler)
+        broken_port = broken.server_address[1]
+        backup_port = backup.server_address[1]
+        threading.Thread(target=broken.serve_forever, daemon=True).start()
+        threading.Thread(target=backup.serve_forever, daemon=True).start()
+        old_models = ai_module.KEYLESS_MODELS
+        old_order = ai_module.KEYLESS_MODEL_ORDER
+        ai_module.KEYLESS_MODELS = {
+            "bad-model": ("Bad AI", f"http://127.0.0.1:{broken_port}", {}),
+            "good-model": ("Good AI", f"http://127.0.0.1:{backup_port}", {}),
+        }
+        ai_module.KEYLESS_MODEL_ORDER = ["bad-model", "good-model"]
+        try:
+            cfg = Config(request_timeout=3, pollinations_enabled=False)
+            route = ModelRoute("keyless", "bad-model", f"http://127.0.0.1:{broken_port}")
+            deltas: list[str] = []
+            notices: list[str] = []
+            text, stopped = stream_chat(
+                cfg, route, [{"role": "user", "content": "привет"}],
+                deltas.append, threading.Event(), on_notice=notices.append,
+            )
+            self.assertFalse(stopped)
+            self.assertEqual(text, "Hello backup")
+            self.assertTrue(notices)
+            self.assertIn("резервную", notices[0])
+        finally:
+            ai_module.KEYLESS_MODELS = old_models
+            ai_module.KEYLESS_MODEL_ORDER = old_order
+            broken.shutdown()
+            broken.server_close()
+            backup.shutdown()
+            backup.server_close()
+
+
 class LimitAndOpsTests(unittest.TestCase):
     def test_stream_retries_with_compact_prompt_after_413(self):
         _SizeLimitHandler.bodies = []

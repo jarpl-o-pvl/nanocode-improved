@@ -175,6 +175,7 @@
       openrouter: "OpenRouter",
       ollama: "Ollama",
       pollinations: "Pollinations",
+      keyless: "Без ключа",
       groq: "Groq",
       gemini: "Gemini",
       mistral: "Mistral",
