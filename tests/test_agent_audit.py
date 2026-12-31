@@ -21,6 +21,7 @@ from unittest import mock
 from nanocode import hooks, mcp, memory, tools
 from nanocode.agent import (
     AgentRunner,
+    AgentStreamFilter,
     _looks_premature,
     _looks_refusal,
     parse_tool_calls,
@@ -966,6 +967,49 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
         joined = "".join(deltas) + result["text"]
         self.assertNotIn("<tool_call", joined)
         self.assertNotIn("tool_code", joined)
+        self.assertIn("Привет", result["text"])
+        self.assertTrue(any("XML" in text for text in seen))
+
+    def test_harmony_rfl_tool_calls_are_hidden_and_parsed(self):
+        raw = (
+            '<|start|>assistant to=subagent<|channel|>analysis <|constrain|>xml<|message|>'
+            '<rfl:parameter name="task">Сделай игру</rfl:parameter><|call|>\n'
+            "Запускаю субагента.\n"
+            'name="subagent"\nname="task"Определи точки\n</rfl:parameter>\n'
+            'name="subagents"\nname="tasks"[{"role":"architect","task":"код"}]\n'
+            '<rfl:parameter name="path">a.py</rfl:parameter>\nГотово.'
+        )
+        calls = parse_tool_calls(raw)
+        self.assertEqual([c["name"] for c in calls], ["subagent"])
+        self.assertEqual(calls[0]["args"]["task"], "Сделай игру")
+        filt = AgentStreamFilter()
+        out = "".join(filt.feed(raw[i:i + 7]) for i in range(0, len(raw), 7)) + filt.flush()
+        for junk in ("rfl", "name=", "subagent", "tasks", "architect", "assistant", "analysis", "xml"):
+            self.assertNotIn(junk, out)
+        self.assertIn("Запускаю субагента.", out)
+        self.assertIn("Готово.", out)
+        visible = strip_tool_lines(raw)
+        self.assertNotIn("name=", visible)
+        self.assertNotIn("rfl", visible)
+
+    def test_harmony_rfl_leak_never_reaches_chat_output(self):
+        replies = [
+            'name="subagent"\nname="task"Сделай игру\n</rfl:parameter>',
+            "Привет! Чем помочь?",
+        ]
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return replies[min(len(seen) - 1, len(replies) - 1)]
+
+        events: list[tuple] = []
+        runner = self.make_runner(chat, emit=events.append, max_steps=4)
+        result = runner.run("привет")
+        deltas = [ev[1] for ev in events if ev and ev[0] == "delta"]
+        joined = "".join(deltas) + result["text"]
+        for junk in ("rfl", "name=", "subagent"):
+            self.assertNotIn(junk, joined)
         self.assertIn("Привет", result["text"])
         self.assertTrue(any("XML" in text for text in seen))
 

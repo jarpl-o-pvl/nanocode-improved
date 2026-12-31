@@ -76,6 +76,29 @@ _XML_FUNC_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# Harmony/Beam models write tool calls as <rfl:parameter name="arg">value</rfl:parameter>.
+# Some providers leak these tags, or only their name="..." fragments, into the chat text.
+_RFL_NAME = r"(?:rfl\s*:\s*[A-Za-z_][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*\s*:\s*parameter)"
+_RFL_TAG_RE = re.compile(r"<\s*/?\s*" + _RFL_NAME + r"\b[^>]*>", re.IGNORECASE)
+_RFL_OPEN_RE = re.compile(r"<\s*" + _RFL_NAME + r"\b[^>]*>", re.IGNORECASE)
+_RFL_CLOSE_RE = re.compile(r"<\s*/\s*" + _RFL_NAME + r"\b[^>]*>", re.IGNORECASE)
+_RFL_PARAM_RE = re.compile(
+    r"<\s*[A-Za-z_][A-Za-z0-9_.-]*\s*:\s*parameter\s+name\s*=\s*\"([^\"]+)\"\s*>"
+    r"(.*?)<\s*/\s*[A-Za-z_][A-Za-z0-9_.-]*\s*:\s*parameter\s*>",
+    re.DOTALL,
+)
+_RFL_CALL_RE = re.compile(
+    r"\bto\s*=\s*(?:functions\.)?([A-Za-z_][A-Za-z0-9_.-]*)"
+    r"(.*?)(?=<\|call\|>|<\|end\|>|<\|start\|>|$)",
+    re.DOTALL,
+)
+_BARE_PARAM_RE = re.compile(r"^\s*name\s*=\s*\"[A-Za-z_][A-Za-z0-9_.-]*\"")
+_RFL_SIGNAL_RE = re.compile(
+    r"<\s*/?\s*" + r"(?:rfl\s*:\s*[A-Za-z_][A-Za-z0-9_.-]*|[A-Za-z_][A-Za-z0-9_.-]*\s*:\s*parameter)"
+    r"\b[^>]*>|^\s*name\s*=\s*\"[A-Za-z_][A-Za-z0-9_.-]*\"",
+    re.MULTILINE | re.IGNORECASE,
+)
+
 AGENT_RULES = """
 Ты — NanoCode, автономный ИИ-разработчик в терминале Linux (версия {version}).
 Ты работаешь сам, без постоянного участия пользователя.
@@ -99,7 +122,7 @@ AGENT_RULES = """
 - Опасные команды (rm -rf /, sudo, shutdown, ...) требуют подтверждения. Отклонено — выбери безопасный путь.
 - Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
 - Для независимых подзадач используй субагентов: subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно.
-- Никогда не пиши в ответе XML-теги вызова инструментов (<tool_call>, <function_call> и подобные) и не вставляй код вызова инструмента в чат. Вызов инструмента — только строка @@TOOL.
+- Никогда не пиши в ответе XML-теги вызова инструментов (<tool_call>, <function_call>, <rfl:parameter> и подобные) и не вставляй код вызова инструмента в чат. Вызов инструмента — только строка @@TOOL.
 - На простой вопрос отвечай коротко обычным текстом, без вызова инструментов.
 """
 
@@ -112,8 +135,31 @@ class AgentStreamFilter:
         self._in_file = False
         self._in_fence = False
         self._in_tool_tag = False
+        self._rfl_depth = 0
+
+    def _strip_rfl(self, line: str) -> str:
+        """Remove <rfl:...> tool tags and everything inside <rfl:parameter>."""
+        out: list[str] = []
+        pos = 0
+        for match in _RFL_TAG_RE.finditer(line):
+            if self._rfl_depth == 0:
+                out.append(line[pos:match.start()])
+            pos = match.end()
+            if _RFL_CLOSE_RE.fullmatch(match.group(0)):
+                if self._rfl_depth > 0:
+                    self._rfl_depth -= 1
+            else:
+                self._rfl_depth += 1
+        if self._rfl_depth == 0:
+            out.append(line[pos:])
+        return "".join(out)
 
     def _line(self, line: str) -> str | None:
+        line = self._strip_rfl(line)
+        if self._rfl_depth > 0:
+            return None
+        if _BARE_PARAM_RE.match(line):
+            return None
         stripped = line.strip()
         match = _LEGACY_RE.match(stripped)
         if match:
@@ -143,7 +189,12 @@ class AgentStreamFilter:
             line = line[:open_tag.start()]
             if not line.strip():
                 return None
+        harmony = bool(re.search(r"<\|[^|>]{1,40}\|>", line))
         line = _TOOL_TAG_RE.sub("", line)
+        if harmony:
+            line = re.sub(r"(?i)\b(?:assistant|analysis|commentary|final|xml)\b", " ", line)
+            line = re.sub(r"\bto\s*=\s*(?:functions\.)?[A-Za-z0-9_.-]+\b", " ", line)
+            line = re.sub(r"[ \t]{2,}", " ", line)
         stripped = line.strip()
         if not stripped:
             return None
@@ -270,6 +321,39 @@ def _calls_from_text_blob(blob: str) -> list[dict]:
     return calls
 
 
+def _rfl_value(raw: str) -> Any:
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    head = value[0]
+    if head in "{[\"" or value in ("true", "false", "null") or re.fullmatch(r"-?\d+(?:\.\d+)?", value):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return value
+    return value
+
+
+def _rfl_tool_calls(text: str) -> list[dict]:
+    """Tool calls in Harmony/Beam format: to=name + <rfl:parameter name=...> values."""
+    calls: list[dict] = []
+    for match in _RFL_CALL_RE.finditer(text or ""):
+        name = match.group(1)
+        params = _RFL_PARAM_RE.findall(match.group(2) or "")
+        if not params:
+            continue
+        args: dict[str, Any] = {}
+        for key, raw in params:
+            if key not in args:
+                args[key] = _rfl_value(raw)
+        if len(args) == 1:
+            only = next(iter(args))
+            if only in ("args", "arguments", "input") and isinstance(args[only], dict):
+                args = args[only]
+        calls.append({"name": name, "args": args})
+    return calls
+
+
 def _xml_tool_calls(text: str) -> list[dict]:
     """Tool calls written as XML tags: <tool_call>...</tool_call> and similar."""
     calls: list[dict] = []
@@ -313,7 +397,7 @@ def parse_tool_calls(text: str) -> list[dict]:
     """Extract tool calls from one model answer (including legacy FILE blocks)."""
     if not text:
         return []
-    xml_calls = _xml_tool_calls(text)
+    xml_calls = _xml_tool_calls(text) + _rfl_tool_calls(text)
     calls: list[dict] = []
     lines = text.splitlines()
     total = len(lines)
@@ -744,6 +828,8 @@ class AgentRunner:
         if text.count("```") % 2 == 1:
             return True
         if _XML_TAG_OPEN_RE.search(text) and not _XML_TAG_CLOSE_RE.search(text):
+            return True
+        if len(_RFL_OPEN_RE.findall(text)) > len(_RFL_CLOSE_RE.findall(text)):
             return True
         for line in text.splitlines():
             stripped = line.strip()
@@ -1251,6 +1337,7 @@ class AgentRunner:
                 visible = strip_tool_lines(raw)
                 if not visible.strip() and format_nudges < 2 and (
                     _TOOL_TAG_RE.search(raw or "")
+                    or _RFL_SIGNAL_RE.search(raw or "")
                     or TOOL_PREFIX in (raw or "")
                     or "```tool" in (raw or "")
                 ):

@@ -1308,11 +1308,16 @@ class NanoTUI:
             files: list[str] = []
             deleted: list[str] = []
             errors: list[str] = []
+            from .agent import AgentStreamFilter
+
             for round_no in range(3):
                 stream_filter = StreamFileFilter()
+                hide_tool_calls = AgentStreamFilter()
 
                 def on_delta(chunk: str) -> None:
                     visible = stream_filter.feed(chunk)
+                    if visible:
+                        visible = hide_tool_calls.feed(visible)
                     if visible:
                         q.put(("delta", assistant, visible))
 
@@ -1323,6 +1328,9 @@ class NanoTUI:
                     on_notice=lambda text: q.put(("notice", text)),
                 )
                 tail = stream_filter.flush()
+                if tail:
+                    tail = hide_tool_calls.feed(tail)
+                tail = (tail or "") + hide_tool_calls.flush()
                 if tail:
                     q.put(("delta", assistant, tail))
                 full_text += text
