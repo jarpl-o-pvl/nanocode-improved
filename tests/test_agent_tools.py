@@ -532,7 +532,7 @@ class AgentLoopTests(BaseTmp):
         self.assertGreaterEqual(log.count("sub"), 2)
         # the subagent's thinking steps are visible in the main Thinking tree
         labels = [e[4] for e in events if e[0] == "op"]
-        self.assertTrue(any("Запускаю субагента analyst" in label for label in labels))
+        self.assertTrue(any("Запускаю субагента Analyst" in label for label in labels))
         self.assertTrue(any("Создаю файл sub_result.txt" in label for label in labels))
 
     def test_agent_dangerous_command_denied_by_policy(self):

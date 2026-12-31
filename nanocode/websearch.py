@@ -44,7 +44,7 @@ class SearchError(Exception):
 
 
 def search_web(
-    query: str, max_results: int = 5, *, provider: str = "duckduckgo", timeout: int = 15
+    query: str, max_results: int = 10, *, provider: str = "duckduckgo", timeout: int = 15
 ) -> list[dict[str, str]]:
     """Search the web and return list of {title, url, snippet}."""
     query = (query or "").strip()
@@ -80,7 +80,7 @@ def search_web(
 
 
 def search_web_checked(
-    query: str, max_results: int = 5, *, provider: str = "duckduckgo", timeout: int = 15
+    query: str, max_results: int = 10, *, provider: str = "duckduckgo", timeout: int = 15
 ) -> list[dict[str, str]]:
     """Run a real web search; raise SearchError when the network is unavailable."""
     try:

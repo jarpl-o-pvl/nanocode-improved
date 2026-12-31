@@ -33,6 +33,7 @@ from .files import Workspace, WorkspaceError
 from .github import GitHubClient, GitHubError, collect_workspace_files
 from .hooks import run_hooks
 from .memory import append_memory, append_history, read_history, search_memory
+from .subagents import ROLES as _SUBAGENT_ROLES, role_title
 from .websearch import SearchError, search_web_checked
 
 
@@ -130,12 +131,15 @@ def normalize_tool_args(name: str, raw: Any) -> dict:
     if isinstance(raw, dict):
         args = {str(k): v for k, v in raw.items()}
     if name in ("write_file", "insert_lines", "append_file", "write_file_base64") and "path" not in args and "file_path" not in args:
-        for alt in ("filepath", "filename", "file"):
+        for alt in ("filepath", "filename", "file_name", "file"):
             if alt in args:
                 args["path"] = args.pop(alt)
                 break
-    if name in ("write_file", "write_file_base64", "insert_lines") and "content" not in args and "text" in args:
-        args["content"] = args.pop("text")
+    if name in ("write_file", "insert_lines", "append_file", "save_skill", "write_file_base64") and "content" not in args:
+        for alt in ("contents", "text", "file_content", "fileContent", "content_text", "body", "code", "value", "data"):
+            if alt in args:
+                args["content"] = args.pop(alt)
+                break
     if name == "write_file_base64" and "data" not in args and "content" in args:
         args["data"] = args.pop("content")
     if name in ("edit_file",) and "old" not in args and "search" in args:
@@ -1805,8 +1809,9 @@ def t_github_prs(ctx: ToolContext, a: dict):
 def t_web_search(ctx: ToolContext, a: dict):
     query = _req(a, "query")
     try:
+        count = max(1, min(int(a.get("max_results") or 10), 50))
         results = search_web_checked(
-            query, max_results=int(a.get("max_results") or 5),
+            query, max_results=count,
             provider=ctx.cfg.search_provider, timeout=ctx.cfg.search_timeout,
         )
     except SearchError as exc:
@@ -2057,10 +2062,7 @@ def t_rollback(ctx: ToolContext, a: dict):
 
 
 # ----------------------------------------------------------------- subagents
-SUBAGENT_ROLE_NAMES = (
-    "developer", "analyst", "tester", "debugger", "reviewer", "security",
-    "architect", "documenter", "researcher",
-)
+SUBAGENT_ROLE_NAMES = tuple(_SUBAGENT_ROLES)
 
 
 def _subagent_role(value: Any) -> str:
@@ -2091,13 +2093,13 @@ def t_subagents_parallel(ctx: ToolContext, a: dict):
     if not isinstance(tasks, list) or not tasks:
         raise ToolError('Нужен список tasks: [{"role":"tester","task":"..."}]')
     clean = []
-    for item in tasks[:6]:
+    for item in tasks[:50]:
         if isinstance(item, dict) and str(item.get("task") or "").strip():
             clean.append((_subagent_role(item.get("role")), str(item.get("task") or ""), str(item.get("context") or "")))
     if not clean:
         raise ToolError("Пустой список задач для субагентов.")
     results: list[tuple[int, str]] = []
-    with ThreadPoolExecutor(max_workers=min(4, len(clean))) as executor:
+    with ThreadPoolExecutor(max_workers=min(8, len(clean))) as executor:
         futures = {
             executor.submit(ctx.run_subagent, role, task, context): index
             for index, (role, task, context) in enumerate(clean)
@@ -2221,7 +2223,7 @@ def build_registry(*, include_subagents: bool = True, include_plugins: bool = Tr
     spec("update_plan", "Обновляю план задачи", "сохранить шаги плана", t_update_plan, "≡", "plan", '{"steps":["..."]}', "plan")
 
     if include_subagents:
-        spec("subagent", "Запускаю субагента {role}: {task}", "отдельный агент со своим контекстом (role: developer, analyst, tester, debugger, security, architect, documenter, researcher, reviewer)", t_subagent, "⚑", "subagent", '{"role":"developer","task":"..."}', "subagents")
+        spec("subagent", "Запускаю субагента {role}: {task}", "отдельный агент со своим контекстом; role — ключ из списка ролей субагентов", t_subagent, "⚑", "subagent", '{"role":"developer","task":"..."}', "subagents")
         spec("subagents", "Запускаю субагентов параллельно", "несколько субагентов одновременно: tasks=[{role,task}]", t_subagents_parallel, "⚑", "subagent", '{"tasks":[{"role":"tester","task":"..."}]}', "subagents")
     if include_plugins:
         try:
@@ -2241,9 +2243,15 @@ def format_label(spec: ToolSpec, args: dict, ctx: ToolContext | None = None) -> 
                 template = "Изменяю файл {path}"
         except Exception:
             pass
+    if spec.name == "subagent":
+        template = "Запускаю субагента " + role_title(str(args.get("role") or "developer")) + ": {task}"
     if spec.name == "subagents":
         tasks = args.get("tasks")
-        if isinstance(tasks, list) and len(tasks) > 1:
+        if isinstance(tasks, list) and len(tasks) == 1 and isinstance(tasks[0], dict):
+            one = tasks[0]
+            template = "Запускаю субагента " + role_title(str(one.get("role") or "developer")) + ": {task}"
+            args = {**args, "task": str(one.get("task") or "")}
+        elif isinstance(tasks, list) and len(tasks) > 1:
             template = "Запускаю субагентов параллельно: {count}"
             args = {**args, "count": str(len(tasks))}
     if spec.name == "read_many":

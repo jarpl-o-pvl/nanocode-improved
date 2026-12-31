@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import socket
+import threading
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -990,6 +991,8 @@ def stream_chat(
     chunks. Returns (accumulated_text, stopped). Closing the response on
     cancel really stops the generation; already received text is kept.
     """
+    if cancel is None:
+        cancel = threading.Event()
     provider = route.provider
     model = route.model
     url, headers = _stream_target(config, route)

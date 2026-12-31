@@ -239,8 +239,8 @@ def _cmd_task(args: argparse.Namespace, cfg: Config) -> int:
     runner = AgentRunner(
         cfg, pool, ws, ai_mode=cfg.ai_mode, emit=emit,
         allow_dangerous=bool(getattr(args, "allow_dangerous", False)),
-        max_steps=int(getattr(args, "max_steps", 40) or 40),
-        max_seconds=int(getattr(args, "timeout", 900) or 900),
+        max_steps=max(0, int(getattr(args, "max_steps", 0) or 0)),
+        max_seconds=max(0, int(getattr(args, "timeout", 0) or 0)),
     )
     try:
         result = runner.run(request)
@@ -1433,8 +1433,8 @@ def build_parser() -> argparse.ArgumentParser:
     task.add_argument("request", nargs="*", help="что сделать обычными словами")
     task.add_argument("-d", "--dir", help="папка проекта (по умолчанию текущая)")
     task.add_argument("--model", help="модель: provider:model")
-    task.add_argument("--max-steps", type=int, default=40, help="лимит шагов агента")
-    task.add_argument("--timeout", type=int, default=900, help="лимит времени в секундах")
+    task.add_argument("--max-steps", type=int, default=0, help="лимит шагов агента (0 — без лимита)")
+    task.add_argument("--timeout", type=int, default=0, help="лимит времени в секундах (0 — без лимита)")
     task.add_argument("--yes", "-y", "--allow-dangerous", dest="allow_dangerous", action="store_true", help="разрешить опасные команды без подтверждения")
     task.add_argument("--quiet", action="store_true", help="не печатать дерево действий")
 

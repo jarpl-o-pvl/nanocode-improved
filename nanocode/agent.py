@@ -29,6 +29,7 @@ from .hooks import run_hooks
 from .memory import append_history, load_memory
 from .modes import mode_params, mode_prompt
 from .skills import skills_text
+from .subagents import ROLES as SUBAGENT_ROLES, role_catalog, role_title
 from .tools import (
     ToolContext,
     ToolError,
@@ -46,18 +47,6 @@ END_MARK = "@@END"
 _LEGACY_RE = re.compile(
     r"^===\s*(FILE|FILE64|FILEBASE64|DELETE|READ|END FILE)\s*(?::\s*(.*?))?\s*===\s*$"
 )
-
-SUBAGENT_ROLES: dict[str, str] = {
-    "developer": "Ты субагент-разработчик: пишешь и правишь код, используешь инструменты.",
-    "analyst": "Ты субагент-аналитик: изучаешь проект, архитектуру, зависимости и объясняешь, как всё устроено.",
-    "tester": "Ты субагент-тестировщик: запускаешь тесты, пишешь новые тесты, проверяешь результат и сообщаешь процент успешных.",
-    "debugger": "Ты субагент по поиску ошибок: находишь причину падений, читаешь логи и трассировки, исправляешь и перепроверяешь.",
-    "reviewer": "Ты субагент-ревьюер: проверяешь качество и правильность кода других агентов, ищешь ошибки и риски.",
-    "security": "Ты субагент по безопасности: ищешь уязвимости (eval, секреты, инъекции, XSS) и предлагаешь исправления.",
-    "architect": "Ты субагент-архитектор: проектируешь структуру приложения, модули и интерфейсы, проверяешь циклические зависимости.",
-    "documenter": "Ты субагент-документатор: пишешь README, документацию и комментарии по реальному коду проекта.",
-    "researcher": "Ты субагент-исследователь: ищешь информацию в интернете и в проекте, читаешь документацию и возвращаешь факты с источниками.",
-}
 
 AGENT_RULES = """
 Ты — NanoCode, автономный ИИ-разработчик в терминале Linux (версия {version}).
@@ -81,7 +70,7 @@ AGENT_RULES = """
 - Ошибку инструмента прочитай и исправь вызов; не повторяй один и тот же неверный вызов.
 - Опасные команды (rm -rf /, sudo, shutdown, ...) требуют подтверждения. Отклонено — выбери безопасный путь.
 - Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
-- Для независимых подзадач используй субагентов: subagent (role: developer, analyst, tester, debugger, reviewer, security, architect, documenter, researcher) или subagents — параллельно.
+- Для независимых подзадач используй субагентов: subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно.
 """
 
 
@@ -181,7 +170,7 @@ def _parse_tool_line(rest: str) -> dict | None:
             return call
     match = re.search(r'"name"\s*:\s*"([A-Za-z0-9_.-]+)"', rest)
     if match:
-        return {"name": match.group(1), "args": {}, "__raw": rest[:200]}
+        return {"name": match.group(1), "args": {}, "__raw": rest[:200], "raw_reason": "bad_json"}
     return {"name": "__parse_error__", "args": {"raw": rest[:300]}}
 
 
@@ -292,6 +281,11 @@ def build_agent_prompt(
     if mode_line:
         parts.append(mode_line)
     parts.append("Доступные инструменты (вызов: @@TOOL {\"name\":\"имя\",\"args\":{...}}):\n" + registry.catalog())
+    if registry.get("subagent") is not None:
+        parts.append(
+            "Роли субагентов (subagent role=<ключ>, task=<задача>; subagents — несколько параллельно):\n"
+            + role_catalog()
+        )
     memory = ""
     try:
         memory = load_memory(root)
@@ -322,6 +316,22 @@ def build_agent_prompt(
     if extra:
         parts.append(extra)
     return "\n\n".join(parts)
+
+
+def _odd_quotes(text: str) -> bool:
+    """True when a JSON text has an unclosed string (odd unescaped quotes)."""
+    count = 0
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            count += 1
+    return count % 2 == 1
 
 
 def _join_continuation(first: str, more: str) -> str:
@@ -441,8 +451,8 @@ class AgentRunner:
         emit: Callable | None = None,
         approve: Callable | None = None,
         allow_dangerous: bool = False,
-        max_steps: int = 40,
-        max_seconds: int = 900,
+        max_steps: int = 0,   # 0 = no step limit
+        max_seconds: int = 0,  # 0 = no time limit
         chat_fn: Callable | None = None,
         web_context: str = "",
         depth: int = 0,
@@ -460,8 +470,8 @@ class AgentRunner:
         self._emit_fn = emit or (lambda ev: None)
         self.approve = approve
         self.allow_dangerous = allow_dangerous
-        self.max_steps = max(1, int(max_steps))
-        self.max_seconds = max(10, int(max_seconds))
+        self.max_steps = max(0, int(max_steps))
+        self.max_seconds = max(0, int(max_seconds))
         self.depth = depth
         self._chat_fn = chat_fn
         self._web_context = web_context
@@ -605,13 +615,17 @@ class AgentRunner:
                 rest = stripped[len(TOOL_PREFIX):].strip().lstrip(":").strip()
                 if rest.count("{") > rest.count("}"):
                     return True
+                # Cut inside a JSON string (a content string) leaves an
+                # unclosed quote even when the braces look balanced.
+                if _odd_quotes(rest):
+                    return True
         return False
 
     def _chat_full(self, messages: list[dict], on_visible: Callable[[str], None]) -> str:
         """Get a complete model answer; continue it automatically when cut off."""
         raw = self._chat(messages, on_visible)
         tries = 0
-        while tries < 2 and self._truncated(raw):
+        while tries < 30 and self._truncated(raw):
             if self.cancel is not None and self.cancel.is_set():
                 break
             tries += 1
@@ -675,6 +689,21 @@ class AgentRunner:
                 "Не удалось разобрать вызов инструмента. Пиши ровно одну строку: "
                 "@@TOOL {\"name\": \"имя\", \"args\": {...}} с корректным JSON. "
                 f"Получено: {raw[:200]}\n@@END"
+            )
+        if call.get("__raw") and call.get("raw_reason"):
+            raw = str(call.get("__raw") or "")
+            label = f"Разбираю вызов инструмента {name}"
+            op = self._op("tool", "◆", label)
+            self._op_done(op, False, label, "некорректный JSON", 0.0)
+            self._append_log(name, "parse", raw[:80], False, "некорректный JSON", 0.0, "")
+            self._last_tool = (False, "", "некорректный JSON")
+            return (
+                "@@RESULT error parse\n"
+                f"Вызов инструмента {name} оборван или содержит некорректный JSON. "
+                "Повтори вызов целиком одной строкой: "
+                f"@@TOOL {{\"name\": \"{name}\", \"args\": {{...}}}} с корректным JSON. "
+                "Внутри строки content не должно быть переносов строк: используй \\n. "
+                "Для большого файла можно применить блок === FILE: путь === ... === END FILE ===.\n@@END"
             )
         spec = self.registry.get(name)
         if spec is None:
@@ -745,7 +774,7 @@ class AgentRunner:
                 self.cfg, self.pool, self.workspace,
                 ai_mode=self.ai_mode, cancel=self.cancel, emit=self._sub_emit,
                 approve=None, allow_dangerous=self.allow_dangerous,
-                max_steps=min(12, self.max_steps), max_seconds=min(240, max(60, self.max_seconds)),
+                max_steps=self.max_steps, max_seconds=self.max_seconds,
                 chat_fn=self._chat_fn, depth=self.depth + 1, extra_system=extra,
                 registry=self._sub_registry,
             )
@@ -778,7 +807,7 @@ class AgentRunner:
         status = "готово" if result.get("ok") else ("остановлен" if result.get("stopped") else "не завершено")
         text = (result.get("text") or "").strip() or "(нет текста отчёта)"
         return (
-            f"Субагент [{role_key}] — {status}, шагов {result.get('steps', 0)}, "
+            f"Субагент [{role_key} · {role_title(role_key)}] — {status}, шагов {result.get('steps', 0)}, "
             f"инструментов {len(getattr(sub, 'exec_log', []) or [])}, "
             f"изменено файлов {len(result.get('changed') or [])}.\nОтчёт:\n{text}"
         )
@@ -968,17 +997,25 @@ class AgentRunner:
         verification_issues: list[str] = []
         action_task = bool(_ACTION_TASK_RE.search(question or ""))
         try:
-            for step in range(1, self.max_steps + 1):
+            step = 0
+            while True:
                 if self.cancel is not None and self.cancel.is_set():
                     self._stopped = True
                     stop_reason = "остановлено пользователем"
                     break
-                if time.time() - started > self.max_seconds:
+                if self.max_seconds and time.time() - started > self.max_seconds:
                     self._stopped = True
                     stop_reason = f"лимит времени {self.max_seconds} с"
                     op = self._op("plan", "≡", "Лимит времени — подвожу итог")
                     self._op_done(op, False, "Лимит времени", stop_reason)
                     break
+                if self.max_steps and step >= self.max_steps:
+                    self._stopped = True
+                    stop_reason = f"достигнут лимит шагов ({self.max_steps})"
+                    op = self._op("plan", "≡", "Лимит шагов — подвожу итог")
+                    self._op_done(op, False, "Лимит шагов", stop_reason)
+                    break
+                step += 1
                 steps = step
                 think = self._op("think", "◈", "В размышлениях")
 
@@ -1129,11 +1166,6 @@ class AgentRunner:
                 final_text = visible
                 ok = True
                 break
-            else:
-                self._stopped = True
-                stop_reason = f"достигнут лимит шагов ({self.max_steps})"
-                op = self._op("plan", "≡", "Лимит шагов — подвожу итог")
-                self._op_done(op, False, "Лимит шагов", stop_reason)
             if self._stopped and stop_reason:
                 summary = self._progress_summary()
                 note = f"Работа остановлена: {stop_reason}."

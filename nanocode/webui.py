@@ -514,7 +514,7 @@ class WebState:
                 try:
                     results = search_web_checked(
                         search_query,
-                        max_results=5,
+                        max_results=10,
                         provider=self.cfg.search_provider,
                         timeout=self.cfg.search_timeout,
                     )

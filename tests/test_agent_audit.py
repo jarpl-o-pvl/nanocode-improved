@@ -813,5 +813,145 @@ class ParallelSubagentTests(BaseTmp):
         self.assertTrue(any("Создаю файл test_out.txt" in label for label in labels))
 
 
+# ------------------------------------ 8. no limits, new subagent roles, fixes
+LISTED_SUBAGENT_ROLES = (
+    "web_search", "deep_research", "multi_search", "fact_checker", "source_finder",
+    "news_search", "academic_search", "answer_finder", "github_search", "code_search",
+    "stackoverflow", "library_finder", "framework_search", "bug_search",
+    "documentation_search", "implementation_finder", "website_explorer", "page_search",
+    "link_explorer", "website_comparison", "site_structure", "browser_research",
+    "pdf_search", "file_search", "download_finder", "version_finder", "license_checker",
+    "alternative_finder", "tutorial_finder", "search_validator", "agent_coordinator",
+    "agent_supervisor", "data_collector", "context_provider", "task_dispatcher",
+    "progress_monitor", "agent_communication", "task_enforcer", "result_merger",
+    "agent_recovery", "priority_manager", "instruction_distributor", "agent_evaluator",
+    "parallel_execution", "main_context",
+)
+
+
+class UnlimitedAndSubagentRolesTests(BaseTmp):
+    def make_runner(self, chat_fn, **kw):
+        return AgentRunner(self.cfg, None, self.ws, chat_fn=chat_fn, **kw)
+
+    def test_all_listed_roles_exist_with_prompts_and_titles(self):
+        from nanocode.agent import SUBAGENT_ROLES
+        from nanocode.subagents import ROLE_INFO, role_title
+
+        for role in LISTED_SUBAGENT_ROLES:
+            self.assertIn(role, SUBAGENT_ROLES, role)
+            self.assertIn(role, tools.SUBAGENT_ROLE_NAMES, role)
+            self.assertIn(role, ROLE_INFO, role)
+            self.assertNotEqual(role_title(role), role)
+        self.assertGreaterEqual(len(SUBAGENT_ROLES), 54)
+        self.assertEqual(len(set(SUBAGENT_ROLES.values())), len(SUBAGENT_ROLES))
+
+    def test_role_title_is_shown_in_thinking_label(self):
+        spec = self.reg.get("subagent")
+        label = tools.format_label(spec, {"role": "web_search", "task": "найди Breguet 14"})
+        self.assertEqual(label, "Запускаю субагента Web Search Agent: найди Breguet 14")
+        label2 = tools.format_label(self.reg.get("subagents"), {"tasks": [{"role": "fact_checker", "task": "проверь факт"}]})
+        self.assertEqual(label2, "Запускаю субагента Fact Checker Agent: проверь факт")
+
+    def test_no_step_or_time_limit_by_default(self):
+        runner = self.make_runner(lambda m: "ok")
+        self.assertEqual(runner.max_steps, 0)
+        self.assertEqual(runner.max_seconds, 0)
+        # an explicit step limit still stops the loop (old behaviour stays)
+        replies = ['@@TOOL {"name": "write_file", "args": {"path": "a.txt", "content": "x\\n"}}']
+
+        def chat(messages):
+            return replies[0]
+
+        limited = self.make_runner(chat, max_steps=1)
+        result = limited.run("создай a.txt")
+        self.assertTrue(result["stopped"])
+        self.assertIn("лимит шагов", result["stop_reason"])
+        self.assertEqual((self.ws_root / "a.txt").read_text(encoding="utf-8"), "x\n")
+
+    def test_subagent_has_no_step_or_time_cap(self):
+        from nanocode import agent as agent_module
+
+        created: list[tuple[int, int, int]] = []
+        orig_init = agent_module.AgentRunner.__init__
+
+        def spy(self, *args, **kwargs):
+            orig_init(self, *args, **kwargs)
+            created.append((self.depth, self.max_steps, self.max_seconds))
+
+        seen: list[str] = []
+
+        def chat(messages):
+            if "Твоя роль:" in messages[0]["content"]:
+                return "Отчёт: факты найдены."
+            if len(messages) == 2:
+                return '@@TOOL {"name": "subagent", "args": {"role": "web_search", "task": "найди факты"}}'
+            seen.append(messages[-1]["content"])
+            return "Готово: субагент нашёл факты."
+
+        runner = self.make_runner(chat)
+        with mock.patch.object(agent_module.AgentRunner, "__init__", spy):
+            result = runner.run("делегируй поиск субагенту")
+        self.assertTrue(result["ok"], result)
+        self.assertIn((1, 0, 0), created)
+        self.assertTrue(any(e["tool"] == "subagent" and e["ok"] for e in result["log"]))
+        self.assertTrue(seen and "Web Search Agent" in seen[0])
+
+    def test_parallel_subagents_accept_more_than_six_tasks(self):
+        seen: list[str] = []
+        ctx = self.ctx(run_subagent=lambda role, task, context="": (seen.append(role) or f"ok {role}"))
+        tasks = [{"role": "web_search", "task": f"задача {i}"} for i in range(10)]
+        out, ok, _ = self.reg.execute(ctx, "subagents", {"tasks": tasks})
+        self.assertTrue(ok, out)
+        self.assertEqual(len(seen), 10)
+        self.assertIn("=== Субагент 10", out)
+
+    def test_write_file_accepts_content_aliases(self):
+        ctx = self.ctx()
+        out, ok, _ = self.reg.execute(ctx, "write_file", {"path": "alias1.txt", "contents": "hi"})
+        self.assertTrue(ok, out)
+        self.assertEqual((self.ws_root / "alias1.txt").read_text(encoding="utf-8"), "hi")
+        out, ok, _ = self.reg.execute(ctx, "write_file", {"file_name": "alias2.txt", "text": "yo"})
+        self.assertTrue(ok, out)
+        self.assertEqual((self.ws_root / "alias2.txt").read_text(encoding="utf-8"), "yo")
+
+    def test_cut_tool_call_is_continued_and_file_is_created(self):
+        calls = {"n": 0}
+
+        def chat(messages):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return '@@TOOL {"name": "write_file", "args": {"path": "big.txt", "content": "part one '
+            if calls["n"] == 2:
+                return 'rest"}}'
+            return "Готово: файл big.txt создан и проверен."
+
+        runner = self.make_runner(chat, max_steps=6)
+        result = runner.run("создай файл big.txt")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((self.ws_root / "big.txt").read_text(encoding="utf-8"), "part one rest")
+        self.assertFalse(any("неверные аргументы" in e["error"] for e in result["log"]))
+
+    def test_broken_json_call_gets_clear_error_and_retry(self):
+        replies = [
+            '@@TOOL {"name": "write_file", "args": {"path": "x.txt", "content": "a" "b"}}',
+            '@@TOOL {"name": "write_file", "args": {"path": "x.txt", "content": "ab\\n"}}',
+            "Готово: файл x.txt создан и проверен.",
+        ]
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return replies[min(len(seen) - 1, len(replies) - 1)]
+
+        runner = self.make_runner(chat, max_steps=8)
+        result = runner.run("создай x.txt")
+        self.assertTrue(result["ok"], result)
+        self.assertEqual((self.ws_root / "x.txt").read_text(encoding="utf-8"), "ab\n")
+        self.assertFalse(result["log"][0]["ok"])
+        self.assertIn("некорректный JSON", result["log"][0]["error"])
+        self.assertIn("некорректный JSON", seen[1])
+        self.assertTrue(result["log"][1]["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()

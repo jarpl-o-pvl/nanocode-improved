@@ -120,6 +120,12 @@ def print_agents_overview(con: Console) -> None:
         f"и {len(AI_TITLES)} запускающих выбранный вариант."
     )
     con.dim("Только один подтверждённый вариант запускается; ИИ не генерирует shell-команды.")
+    from .subagents import ROLES, ROLE_INFO
+    con.line()
+    con.line(f"Субагенты агента (subagent role=<ключ>, subagents — параллельно): {len(ROLES)} ролей", "bold")
+    for role in ROLES:
+        title, hint = ROLE_INFO.get(role, (role, ""))
+        con.dim(f"    {role:<22} {title}: {hint}")
 
 
 def answer_once(con: Console, pool: AIPool, question: str) -> int:

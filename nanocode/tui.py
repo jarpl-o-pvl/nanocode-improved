@@ -818,8 +818,8 @@ class NanoTUI:
         self._turn_files = False
         self._last_files: dict | None = None
         self.allow_dangerous = False
-        self.agent_max_steps = 30
-        self.agent_max_seconds = 900
+        self.agent_max_steps = 0    # 0 = без лимита шагов
+        self.agent_max_seconds = 0  # 0 = без лимита времени
         self._mode_switch: str | None = None
         self._modal_clicks: list[tuple[int, int, int, int, str]] = []
         self.chat_scroll = 0
@@ -1265,7 +1265,7 @@ class NanoTUI:
                 q.put(("op_live", op, f"Поиск: {question[:60]}"))
                 try:
                     results = search_web_checked(
-                        question, max_results=5, provider=self.cfg.search_provider,
+                        question, max_results=10, provider=self.cfg.search_provider,
                         timeout=self.cfg.search_timeout,
                     )
                     self._op_done(op, "✓", f"Найдено источников: {len(results)}")
@@ -1419,7 +1419,7 @@ class NanoTUI:
                 q.put(("op_live", op, f"Поиск: {question[:60]}"))
                 try:
                     results = search_web_checked(
-                        question, max_results=5, provider=self.cfg.search_provider,
+                        question, max_results=10, provider=self.cfg.search_provider,
                         timeout=self.cfg.search_timeout,
                     )
                     self._op_done(op, "✓", f"Поиск в интернете: источников {len(results)}")
@@ -1494,8 +1494,8 @@ class NanoTUI:
                 cancel=cancel, emit=emit, approve=approve,
                 allow_dangerous=bool(getattr(self, "allow_dangerous", False)),
                 web_context=web_context,
-                max_steps=int(getattr(self, "agent_max_steps", 30)),
-                max_seconds=int(getattr(self, "agent_max_seconds", 900)),
+                max_steps=int(getattr(self, "agent_max_steps", 0)),
+                max_seconds=int(getattr(self, "agent_max_seconds", 0)),
             )
             result = runner.run(question)
             if self.busy_start:
@@ -2309,7 +2309,7 @@ class NanoTUI:
     def _search_worker(self, query: str, op: int) -> None:
         q = self.q
         try:
-            results = search_web_checked(query, max_results=5, provider=self.cfg.search_provider,
+            results = search_web_checked(query, max_results=10, provider=self.cfg.search_provider,
                                          timeout=self.cfg.search_timeout)
             self._op_done(op, "✓", f"Поиск: {query[:40]} — источников {len(results)}")
             if not results:
