@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -1087,6 +1088,100 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
         self.assertIn("некорректный JSON", result["log"][0]["error"])
         self.assertIn("некорректный JSON", seen[1])
         self.assertTrue(result["log"][1]["ok"])
+
+
+
+# ------------------------------- 9. JSON tool results and auto subagents
+class JsonResultAndAutoSubagentTests(BaseTmp):
+    def make_runner(self, chat_fn, **kw):
+        return AgentRunner(self.cfg, None, self.ws, chat_fn=chat_fn, **kw)
+
+    def test_tool_results_are_valid_json_for_read_file_and_run_command(self):
+        (self.ws_root / "a.txt").write_text("hello\nworld\n", encoding="utf-8")
+        replies = [
+            '@@TOOL {"name": "read_file", "args": {"path": "a.txt"}}\n'
+            '@@TOOL {"name": "run_command", "args": {"command": "echo hi"}}\n'
+            '@@TOOL {"name": "run_command", "args": {"command": "python3 -c \\"import sys; sys.exit(3)\\""}}',
+            "Готово: файл прочитан, команды выполнены.",
+        ]
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return replies[min(len(seen) - 1, len(replies) - 1)]
+
+        runner = self.make_runner(chat, max_steps=4)
+        result = runner.run("прочитай a.txt и выполни echo")
+        self.assertTrue(result["ok"], result)
+        ok_blocks = {
+            m.group(1): json.loads(m.group(2))
+            for m in re.finditer(r"@@RESULT ok (\w+)\n(.*?)\n@@END", seen[1], re.DOTALL)
+        }
+        self.assertIn("read_file", ok_blocks)
+        self.assertIn("run_command", ok_blocks)
+        self.assertEqual(ok_blocks["read_file"]["tool"], "read_file")
+        self.assertTrue(ok_blocks["read_file"]["ok"])
+        self.assertIn("hello", ok_blocks["read_file"]["result"])
+        self.assertEqual(ok_blocks["run_command"]["tool"], "run_command")
+        self.assertIn("hi", ok_blocks["run_command"]["result"])
+        err = re.search(r"@@RESULT error run_command\n(.*?)\n@@END", seen[1], re.DOTALL)
+        self.assertIsNotNone(err)
+        failed = json.loads(err.group(1))
+        self.assertEqual(failed["tool"], "run_command")
+        self.assertFalse(failed["ok"])
+        self.assertIn("error", failed)
+
+    def test_needed_subagents_start_automatically_and_send_real_data(self):
+        (self.ws_root / "app.py").write_text("value = 41\n", encoding="utf-8")
+        counts: dict[str, int] = {}
+        main_rounds = {"n": 0}
+        main_seen: list[str] = []
+        events: list[tuple] = []
+
+        def chat(messages):
+            system = messages[0]["content"]
+            if "Твоя роль:" in system:
+                role = "analyst" if "аналитик" in system else "debugger"
+                counts[role] = counts.get(role, 0) + 1
+                if counts[role] == 1:
+                    return '@@TOOL {"name": "read_file", "args": {"path": "app.py"}}'
+                return f"Отчёт ({role}): данные собраны."
+            main_rounds["n"] += 1
+            main_seen.append(messages[-1]["content"])
+            if main_rounds["n"] == 1:
+                return '@@TOOL {"name": "read_file", "args": {"path": "app.py"}}'
+            return "Готово: проект изучен, данные субагентов получены."
+
+        runner = self.make_runner(chat, emit=events.append, max_steps=6)
+        result = runner.run("проанализируй проект и исправь ошибку в app.py")
+        self.assertTrue(result["ok"], result)
+        # both subagents ran without the model asking for them
+        self.assertEqual(main_rounds["n"], 2)
+        self.assertEqual(counts.get("analyst"), 2)
+        self.assertEqual(counts.get("debugger"), 2)
+        sub_entries = [e for e in result["log"] if e.get("subagent")]
+        self.assertEqual({e["subagent"] for e in sub_entries}, {"analyst", "debugger"})
+        # the main AI received the real data collected by the subagents
+        self.assertIn("value = 41", main_seen[0])
+        self.assertIn("Собранные данные", main_seen[0])
+        self.assertIn("read_file", main_seen[0])
+        labels = [e[4] for e in events if e[0] == "op"]
+        self.assertTrue(any("Запускаю субагента Analyst Agent" in label for label in labels))
+        self.assertTrue(any("Запускаю субагента Debugger Agent" in label for label in labels))
+
+    def test_auto_subagents_can_be_disabled_explicitly(self):
+        main_rounds = {"n": 0}
+
+        def chat(messages):
+            if "Твоя роль:" in messages[0]["content"]:
+                raise AssertionError("subagent must not start")
+            main_rounds["n"] += 1
+            return "Привет!"
+
+        runner = self.make_runner(chat, max_steps=2)
+        result = runner.run("проанализируй проект без субагентов")
+        self.assertEqual(main_rounds["n"], 1)
+        self.assertTrue(result["ok"], result)
 
 
 if __name__ == "__main__":

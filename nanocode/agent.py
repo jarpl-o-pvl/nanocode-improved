@@ -110,6 +110,30 @@ _RFL_SIGNAL_RE = re.compile(
     re.MULTILINE | re.IGNORECASE,
 )
 
+# Automatic subagent dispatch: the main agent starts the needed subagent by
+# itself, without the user asking. The subagent gathers real data with tools
+# and sends it back to the main AI.
+_AUTO_SUBAGENT_RULES: tuple[tuple[str, re.Pattern], ...] = (
+    ("analyst", re.compile(
+        r"(?i)\b(?:проанализир\w*|анализ\w*|изучи\w*|исследуй\w*|разбери\w*|архитектур\w*|"
+        r"структур\w*\s+проект\w*|что\s+в\s+проекте|как\s+устроен\w*|зависимост\w*|"
+        r"analy[sz]e\w*|explore\w*|architecture)\b"
+    )),
+    ("debugger", re.compile(
+        r"(?i)\b(?:ошибк\w*|баг\w*|падает|упал\w*|не\s+работает|сломал\w*|traceback|exception|"
+        r"debug\w*|дебаг\w*|почини\w*|исправ\w*\s+ошибк\w*)\b"
+    )),
+    ("tester", re.compile(
+        r"(?i)\b(?:тест\w*|unittest|pytest|run_tests|прогони\s+тест\w*|проверь\s+тест\w*|verify\s+tests?)\b"
+    )),
+)
+_AUTO_SUBAGENT_OFF_RE = re.compile(r"(?i)(?:без\s+субагент|не\s+запускай\s+субагент|no\s+subagents?)")
+_AUTO_SUBAGENT_PURPOSE: dict[str, str] = {
+    "analyst": "Изучи проект и собери реальные данные (структура, файлы, зависимости) для задачи",
+    "debugger": "Найди причину ошибки и собери реальные данные (файлы, логи, трассировки) для задачи",
+    "tester": "Проверь тесты проекта и собери реальные данные о результате для задачи",
+}
+
 AGENT_RULES = """
 Ты — NanoCode, автономный ИИ-разработчик в терминале Linux (версия {version}).
 Ты работаешь сам, без постоянного участия пользователя.
@@ -127,12 +151,12 @@ AGENT_RULES = """
 
 Как вызывать инструменты:
 - Отдельной строкой: @@TOOL {{"name": "имя", "args": {{...}}}} (несколько — несколько строк).
-- Указывай все обязательные аргументы (например path). Результат придёт сообщением "@@RESULT ok/error ...".
+- Указывай все обязательные аргументы (например path). Результат придёт сообщением "@@RESULT ok/error имя" и JSON {{"tool", "ok", "result"}}. Это нормальный формат результата; не пиши, что инструмент «не вернул JSON».
 - Старый формат тоже работает: === FILE: путь === ... === END FILE ===, === READ: путь ===, === DELETE: путь ===.
 - Ошибку инструмента прочитай и исправь вызов; не повторяй один и тот же неверный вызов.
 - Опасные команды (rm -rf /, sudo, shutdown, ...) требуют подтверждения. Отклонено — выбери безопасный путь.
 - Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
-- Для независимых подзадач используй субагентов: subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно.
+- Субагенты запускаются автоматически при необходимости: для анализа проекта, тестов и поиска ошибок. Для отдельных подзадач сам, без просьбы пользователя, вызывай subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно. Субагент сам собирает данные инструментами и присылает их тебе.
 - Никогда не пиши в ответе XML-теги вызова инструментов (<tool_call>, <function_call>, <rfl:parameter> и подобные) и не вставляй код вызова инструмента в чат. Вызов инструмента — только строка @@TOOL.
 - Не выводи исходный код, содержимое файлов, патчи и длинные команды в чат. Пиши код только в файлы через write_file/edit_file. В чате — короткий отчёт. Исключение: пользователь прямо попросил показать код.
 - Не имитируй действия: не пиши «запускаю», «смотрю проект», «файл создан», «задача завершена», если инструмент реально не выполнялся. Каждое действие — реальный вызов инструмента и его результат.
@@ -962,6 +986,38 @@ class AgentRunner:
         return _ACTION_MAP.get(name) or spec.category or spec.kind or "tool"
 
     @staticmethod
+    def _result_block(name: str, ok: bool, out: str, reason: str = "", state: str = "") -> str:
+        """Tool result for the model: @@RESULT header and a valid JSON body."""
+        text = "" if out is None else str(out)
+        shorted = _short_result(text, 12000)
+        payload: dict[str, Any] = {"tool": name, "ok": bool(ok), "result": shorted}
+        if not ok and reason:
+            payload["error"] = str(reason)
+        if len(shorted) < len(text):
+            payload["truncated"] = True
+        body = json.dumps(payload, ensure_ascii=False, default=str)
+        if len(body) > 24000:
+            payload["result"] = _short_result(text, 4000)
+            payload["truncated"] = True
+            body = json.dumps(payload, ensure_ascii=False, default=str)
+        flag = state or ("ok" if ok else "error")
+        head = f"@@RESULT {flag}" + (f" {name}" if name else "")
+        return f"{head}\n{body}\n@@END"
+
+    def _auto_subagent_plan(self, question: str) -> list[tuple[str, str]]:
+        """Pick the subagents that must start automatically for this task."""
+        if self.depth != 0 or self.registry.get("subagent") is None:
+            return []
+        text = question or ""
+        if _AUTO_SUBAGENT_OFF_RE.search(text) or len(text.strip()) < 12:
+            return []
+        plan: list[tuple[str, str]] = []
+        for role, pattern in _AUTO_SUBAGENT_RULES:
+            if pattern.search(text):
+                plan.append((role, f"{_AUTO_SUBAGENT_PURPOSE[role]}: {text[:500]}"))
+        return plan
+
+    @staticmethod
     def _target_for(args: dict) -> str:
         for key in ("path", "src", "url", "name", "repo", "id", "command", "query", "task", "pattern"):
             value = args.get(key)
@@ -981,11 +1037,14 @@ class AgentRunner:
             self._op_done(op, False, "Разбираю вызов инструмента", "некорректный JSON", 0.0)
             self._append_log(name, "parse", raw[:80], False, "некорректный JSON", 0.0, "")
             self._last_tool = (False, "", "некорректный JSON")
-            return (
-                "@@RESULT error parse\n"
+            return self._result_block(
+                "",
+                False,
                 "Не удалось разобрать вызов инструмента. Пиши ровно одну строку: "
                 "@@TOOL {\"name\": \"имя\", \"args\": {...}} с корректным JSON. "
-                f"Получено: {raw[:200]}\n@@END"
+                f"Получено: {raw[:200]}",
+                "некорректный JSON",
+                state="error parse",
             )
         if call.get("__raw") and call.get("raw_reason"):
             raw = str(call.get("__raw") or "")
@@ -994,13 +1053,16 @@ class AgentRunner:
             self._op_done(op, False, label, "некорректный JSON", 0.0)
             self._append_log(name, "parse", raw[:80], False, "некорректный JSON", 0.0, "")
             self._last_tool = (False, "", "некорректный JSON")
-            return (
-                "@@RESULT error parse\n"
+            return self._result_block(
+                name,
+                False,
                 f"Вызов инструмента {name} оборван или содержит некорректный JSON. "
                 "Повтори вызов целиком одной строкой: "
                 f"@@TOOL {{\"name\": \"{name}\", \"args\": {{...}}}} с корректным JSON. "
                 "Внутри строки content не должно быть переносов строк: используй \\n. "
-                "Для большого файла можно применить блок === FILE: путь === ... === END FILE ===.\n@@END"
+                "Для большого файла можно применить блок === FILE: путь === ... === END FILE ===.",
+                "некорректный JSON",
+                state="error parse",
             )
         spec = self.registry.get(name)
         if spec is None:
@@ -1009,7 +1071,7 @@ class AgentRunner:
             self._op_done(op, False, f"Неизвестный инструмент: {name}", "нет такого инструмента", 0.0)
             self._append_log(name, "unknown", "", False, "нет такого инструмента", 0.0, "")
             self._last_tool = (False, "", "нет такого инструмента")
-            return f"@@RESULT error {name}\nНеизвестный инструмент «{name}». Доступные: {names}\n@@END"
+            return self._result_block(name, False, f"Неизвестный инструмент «{name}». Доступные: {names}", "нет такого инструмента")
         label = format_label(spec, args, self.ctx)
         action = self._action_for(spec, args, name, self.ctx)
         target = self._target_for(args)
@@ -1047,8 +1109,7 @@ class AgentRunner:
         self._op_done(op, ok, label, reason, elapsed)
         self._append_log(name, action, target, ok, reason, elapsed, out)
         self._last_tool = (ok, out, reason)
-        header = f"@@RESULT {'ok' if ok else 'error'} {name}"
-        return f"{header}\n{_short_result(out)}\n@@END"
+        return self._result_block(name, ok, out, reason)
 
     # ------------------------------------------------------------- subagents
     def _sub_emit(self, event: tuple) -> None:
@@ -1103,11 +1164,25 @@ class AgentRunner:
             self.exec_log.append(item)
         status = "готово" if result.get("ok") else ("остановлен" if result.get("stopped") else "не завершено")
         text = (result.get("text") or "").strip() or "(нет текста отчёта)"
-        return (
+        report = (
             f"Субагент [{role_key} · {role_title(role_key)}] — {status}, шагов {result.get('steps', 0)}, "
             f"инструментов {len(getattr(sub, 'exec_log', []) or [])}, "
             f"изменено файлов {len(result.get('changed') or [])}.\nОтчёт:\n{text}"
         )
+        # Send the real data the subagent collected to the main AI itself.
+        data_lines: list[str] = []
+        for entry in (getattr(sub, "exec_log", []) or [])[-12:]:
+            if not entry.get("ok"):
+                continue
+            target = str(entry.get("target") or "").strip()
+            collected = str(entry.get("result") or "").strip()
+            if not collected:
+                continue
+            where = f" ({target})" if target else ""
+            data_lines.append(f"- {entry.get('tool')}{where}: {collected}")
+        if data_lines:
+            report += "\n\nСобранные данные (реальные результаты инструментов):\n" + _cut("\n".join(data_lines), 4000)
+        return report
 
     # ------------------------------------------------------------ compression
     @staticmethod
@@ -1278,6 +1353,23 @@ class AgentRunner:
                 messages.append({"role": role, "content": _cut(content, 3500)})
         messages.append({"role": "user", "content": question})
         self._emit(("status", "Агент приступил к задаче"))
+        auto_plan = self._auto_subagent_plan(question)
+        if auto_plan:
+            names = ", ".join(role_title(role) for role, _ in auto_plan)
+            self._emit(("status", "Автоматически запускаю субагентов: " + names))
+            collected_blocks: list[str] = []
+            for role, task in auto_plan:
+                collected_blocks.append(self._execute({
+                    "name": "subagent",
+                    "args": {"role": role, "task": task, "context": str(question or "")[:1500]},
+                }))
+            messages.append({
+                "role": "user",
+                "content": (
+                    "Результаты инструментов (автоматические субагенты уже собрали реальные данные "
+                    "инструментами и передали их тебе):\n" + "\n\n".join(collected_blocks)
+                ),
+            })
         self._run_hook("SessionStart", {"prompt": question[:300], "root": str(ctx.root), "cwd": str(ctx.root)})
 
         final_text = ""
