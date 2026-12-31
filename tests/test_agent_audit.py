@@ -677,7 +677,8 @@ class AgentAuditTests(BaseTmp):
     def test_finish_reason_length_triggers_continuation_flag(self):
         runner = self.make_runner(lambda m: "Готово.")
         runner._last_finish_reason = "length"
-        self.assertTrue(runner._truncated("Готово."))
+        self.assertFalse(runner._truncated("Готово."))
+        self.assertTrue(runner._truncated("Готово, сейчас созда"))
         runner._last_finish_reason = "stop"
         self.assertFalse(runner._truncated("Готово."))
         self.assertTrue(runner._truncated("```tool\n{\"name\": \"x\"}"))
@@ -930,6 +931,56 @@ class UnlimitedAndSubagentRolesTests(BaseTmp):
         self.assertTrue(result["ok"], result)
         self.assertEqual((self.ws_root / "big.txt").read_text(encoding="utf-8"), "part one rest")
         self.assertFalse(any("неверные аргументы" in e["error"] for e in result["log"]))
+
+    def test_xml_tool_call_tags_are_hidden_and_parsed(self):
+        raw = (
+            "Сейчас создам файл.\n"
+            '<tool_call>{"name": "write_file", "args": {"path": "xml.txt", "content": "ok\\n"}}</tool_call>\n'
+            "<tool_call:start>\n{\"name\": \"read_file\", \"args\": {\"path\": \"xml.txt\"}}\n<tool_call:end>\n"
+            "<|tool_call|>\nГотово."
+        )
+        calls = parse_tool_calls(raw)
+        self.assertEqual([c["name"] for c in calls], ["write_file", "read_file"])
+        self.assertEqual(calls[0]["args"]["path"], "xml.txt")
+        visible = strip_tool_lines(raw)
+        for tag in ("<tool_call", "tool_call:start", "<|tool_call|>", "\"name\""):
+            self.assertNotIn(tag, visible)
+        self.assertIn("Сейчас создам файл.", visible)
+        self.assertIn("Готово.", visible)
+
+    def test_xml_tool_call_tags_never_reach_chat_output(self):
+        replies = [
+            '<tool_call:start>\ntool_code()\n<tool_call:end>',
+            "Привет! Чем помочь?",
+        ]
+        seen: list[str] = []
+
+        def chat(messages):
+            seen.append(messages[-1]["content"])
+            return replies[min(len(seen) - 1, len(replies) - 1)]
+
+        events: list[tuple] = []
+        runner = self.make_runner(chat, emit=events.append, max_steps=4)
+        result = runner.run("привет")
+        deltas = [ev[1] for ev in events if ev and ev[0] == "delta"]
+        joined = "".join(deltas) + result["text"]
+        self.assertNotIn("<tool_call", joined)
+        self.assertNotIn("tool_code", joined)
+        self.assertIn("Привет", result["text"])
+        self.assertTrue(any("XML" in text for text in seen))
+
+    def test_continuation_is_capped_and_stops_without_growth(self):
+        calls = {"n": 0}
+
+        def chat(messages):
+            calls["n"] += 1
+            return 'Готово, сейчас созда'  # never ends cleanly
+
+        runner = self.make_runner(chat, max_steps=3)
+        result = runner.run("привет")
+        self.assertLessEqual(calls["n"], 1 + 4)
+        self.assertLessEqual(sum(1 for e in runner.exec_log if e.get("tool") == "think"), 0)
+        self.assertIn("Готово", result["text"])
 
     def test_broken_json_call_gets_clear_error_and_retry(self):
         replies = [

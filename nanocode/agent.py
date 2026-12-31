@@ -43,9 +43,37 @@ from .utils import short
 TOOL_PREFIX = "@@TOOL"
 RESULT_PREFIX = "@@RESULT"
 END_MARK = "@@END"
+MAX_CONTINUATIONS = 4
 
 _LEGACY_RE = re.compile(
     r"^===\s*(FILE|FILE64|FILEBASE64|DELETE|READ|END FILE)\s*(?::\s*(.*?))?\s*===\s*$"
+)
+
+# XML-style pseudo tool calls that some models write in the chat text.
+_TOOL_TAG_RE = re.compile(
+    r"<\s*/?\s*(?:tool_calls?|function_calls?)\b[^>]*>"
+    r"|<\s*tool_call\s*:\s*(?:start|end)\s*>"
+    r"|<\|[A-Za-z0-9_:-]{1,40}\|>",
+    re.IGNORECASE,
+)
+_XML_TAG_OPEN_RE = re.compile(
+    r"<\s*(?:tool_calls?|function_calls?)\b[^>]*>"
+    r"|<\s*tool_call\s*:\s*start\s*>",
+    re.IGNORECASE,
+)
+_XML_TAG_CLOSE_RE = re.compile(
+    r"<\s*/\s*(?:tool_calls?|function_calls?)\s*>"
+    r"|<\s*tool_call\s*:\s*end\s*>",
+    re.IGNORECASE,
+)
+_XML_BLOCK_RE = re.compile(
+    r"<\s*(tool_calls?|function_calls?)\b[^>]*>(.*?)<\s*/\s*\1\s*>"
+    r"|<\s*tool_call\s*:\s*start\s*>(.*?)<\s*tool_call\s*:\s*end\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_XML_FUNC_RE = re.compile(
+    r"<\s*function\s*=\s*([A-Za-z0-9_.-]+)\s*>(.*?)<\s*/\s*function\s*>",
+    re.IGNORECASE | re.DOTALL,
 )
 
 AGENT_RULES = """
@@ -71,6 +99,8 @@ AGENT_RULES = """
 - Опасные команды (rm -rf /, sudo, shutdown, ...) требуют подтверждения. Отклонено — выбери безопасный путь.
 - Файлы меняй только внутри папки проекта: write_file (создать/переписать), edit_file (точная замена old → new).
 - Для независимых подзадач используй субагентов: subagent (role — ключ из списка ролей субагентов ниже) или subagents — параллельно.
+- Никогда не пиши в ответе XML-теги вызова инструментов (<tool_call>, <function_call> и подобные) и не вставляй код вызова инструмента в чат. Вызов инструмента — только строка @@TOOL.
+- На простой вопрос отвечай коротко обычным текстом, без вызова инструментов.
 """
 
 
@@ -81,6 +111,7 @@ class AgentStreamFilter:
         self._buffer = ""
         self._in_file = False
         self._in_fence = False
+        self._in_tool_tag = False
 
     def _line(self, line: str) -> str | None:
         stripped = line.strip()
@@ -100,6 +131,21 @@ class AgentStreamFilter:
         if self._in_fence:
             if stripped.startswith("```"):
                 self._in_fence = False
+            return None
+        if self._in_tool_tag:
+            if _XML_TAG_CLOSE_RE.search(line):
+                self._in_tool_tag = False
+            return None
+        open_tag = _XML_TAG_OPEN_RE.search(line)
+        if open_tag:
+            if not _XML_TAG_CLOSE_RE.search(line[open_tag.end():]):
+                self._in_tool_tag = True
+            line = line[:open_tag.start()]
+            if not line.strip():
+                return None
+        line = _TOOL_TAG_RE.sub("", line)
+        stripped = line.strip()
+        if not stripped:
             return None
         if stripped.startswith(TOOL_PREFIX) or stripped.startswith(RESULT_PREFIX) or stripped == END_MARK:
             return None
@@ -174,11 +220,101 @@ def _parse_tool_line(rest: str) -> dict | None:
     return {"name": "__parse_error__", "args": {"raw": rest[:300]}}
 
 
+def _calls_from_text_blob(blob: str) -> list[dict]:
+    """Extract tool calls from JSON text inside an XML tool block."""
+    blob = (blob or "").strip()
+    if not blob:
+        return []
+    blob = re.sub(r"^```[A-Za-z0-9_-]*\s*", "", blob)
+    blob = re.sub(r"\s*```$", "", blob).strip()
+    docs: list[Any] = []
+    try:
+        docs.append(json.loads(blob))
+    except ValueError:
+        for line in blob.splitlines():
+            line = line.strip()
+            if not line.startswith("{") and not line.startswith("["):
+                continue
+            try:
+                docs.append(json.loads(line))
+            except ValueError:
+                continue
+        if not docs:
+            start, end = blob.find("{"), blob.rfind("}")
+            if start != -1 and end > start:
+                try:
+                    docs.append(json.loads(blob[start:end + 1]))
+                except ValueError:
+                    pass
+    calls: list[dict] = []
+
+    def add(obj: Any) -> None:
+        if isinstance(obj, list):
+            for item in obj:
+                add(item)
+            return
+        if not isinstance(obj, dict):
+            return
+        inner = obj.get("function") if isinstance(obj.get("function"), dict) else None
+        if inner is not None and inner.get("name"):
+            merged = dict(obj)
+            merged.update(inner)
+            obj = merged
+        if obj.get("name") or obj.get("tool"):
+            call = _call_from_json(obj)
+            if call is not None:
+                calls.append(call)
+
+    for doc in docs:
+        add(doc)
+    return calls
+
+
+def _xml_tool_calls(text: str) -> list[dict]:
+    """Tool calls written as XML tags: <tool_call>...</tool_call> and similar."""
+    calls: list[dict] = []
+    for match in _XML_BLOCK_RE.finditer(text or ""):
+        body = match.group(2) if match.group(2) is not None else (match.group(3) or "")
+        calls.extend(_calls_from_text_blob(body))
+    for match in _XML_FUNC_RE.finditer(text or ""):
+        name = match.group(1)
+        blob = match.group(2).strip()
+        args: Any = {}
+        try:
+            args = json.loads(blob) if blob else {}
+        except ValueError:
+            parsed = _calls_from_text_blob(blob)
+            args = (parsed[0].get("args") if parsed else {}) or {}
+        if not isinstance(args, dict):
+            args = {"value": args}
+        calls.append({"name": name, "args": args})
+    return calls
+
+
+def _dedupe_calls(calls: list[dict]) -> list[dict]:
+    out: list[dict] = []
+    seen: set[str] = set()
+    for call in calls:
+        try:
+            key = json.dumps(
+                {"name": call.get("name"), "args": call.get("args")},
+                ensure_ascii=False, sort_keys=True, default=str,
+            )
+        except Exception:
+            key = str(call)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(call)
+    return out
+
+
 def parse_tool_calls(text: str) -> list[dict]:
     """Extract tool calls from one model answer (including legacy FILE blocks)."""
-    calls: list[dict] = []
     if not text:
-        return calls
+        return []
+    xml_calls = _xml_tool_calls(text)
+    calls: list[dict] = []
     lines = text.splitlines()
     total = len(lines)
     i = 0
@@ -252,7 +388,7 @@ def parse_tool_calls(text: str) -> list[dict]:
             i += 1
             continue
         i += 1
-    return calls
+    return _dedupe_calls(xml_calls) + calls
 
 
 def build_agent_prompt(
@@ -605,9 +741,9 @@ class AgentRunner:
         text = raw or ""
         if not text.strip():
             return False
-        if self._last_finish_reason in ("length", "max_tokens"):
-            return True
         if text.count("```") % 2 == 1:
+            return True
+        if _XML_TAG_OPEN_RE.search(text) and not _XML_TAG_CLOSE_RE.search(text):
             return True
         for line in text.splitlines():
             stripped = line.strip()
@@ -619,13 +755,20 @@ class AgentRunner:
                 # unclosed quote even when the braces look balanced.
                 if _odd_quotes(rest):
                     return True
+        if self._last_finish_reason in ("length", "max_tokens"):
+            # A clean ending means the answer is complete even if the provider
+            # reports a token limit; do not loop on simple answers.
+            tail = text.rstrip()
+            if tail and tail[-1] in ".!?…:;\"'`)]}":
+                return False
+            return True
         return False
 
     def _chat_full(self, messages: list[dict], on_visible: Callable[[str], None]) -> str:
         """Get a complete model answer; continue it automatically when cut off."""
         raw = self._chat(messages, on_visible)
         tries = 0
-        while tries < 30 and self._truncated(raw):
+        while tries < MAX_CONTINUATIONS and self._truncated(raw):
             if self.cancel is not None and self.cancel.is_set():
                 break
             tries += 1
@@ -643,12 +786,16 @@ class AgentRunner:
             finally:
                 messages.pop()
                 messages.pop()
-            if not more:
+            if not more or not more.strip():
                 self._op_done(op, False, "Продолжение генерации", "пустой ответ")
                 break
+            before = raw
             raw = _join_continuation(raw, more)
             self._op_done(op, True, f"Генерация продолжена (часть {tries + 1})")
             self._stopped = False
+            if raw.strip() == before.strip() or len(raw.strip()) <= len(before.strip()):
+                # No new text arrived: stop the continuation chain.
+                break
         return raw
 
     # -------------------------------------------------------------- execute
@@ -991,6 +1138,7 @@ class AgentRunner:
         no_progress = 0
         premature_nudges = 0
         no_tool_nudges = 0
+        format_nudges = 0
         verify_attempts = 0
         verified = False
         verification_info: dict = {}
@@ -1101,6 +1249,23 @@ class AgentRunner:
                     continue
                 # No tool calls: the model wants to finish. Check it is real.
                 visible = strip_tool_lines(raw)
+                if not visible.strip() and format_nudges < 2 and (
+                    _TOOL_TAG_RE.search(raw or "")
+                    or TOOL_PREFIX in (raw or "")
+                    or "```tool" in (raw or "")
+                ):
+                    format_nudges += 1
+                    messages.append({"role": "assistant", "content": raw})
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            "Не пиши вызов инструмента в чате, XML-тегами (<tool_call> и подобными) "
+                            "или блоком кода. Вызывай инструмент одной строкой: "
+                            "@@TOOL {\"name\": \"имя\", \"args\": {...}}. Если инструмент не нужен — "
+                            "ответь пользователю обычным текстом."
+                        ),
+                    })
+                    continue
                 if _looks_premature(visible) and premature_nudges < 2:
                     premature_nudges += 1
                     messages.append({"role": "assistant", "content": raw})
