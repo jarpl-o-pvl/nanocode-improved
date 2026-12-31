@@ -30,7 +30,7 @@ new_thinking = """    def _thinking_lines(self, width: int | None = None) -> lis
         Two display modes, selected by the ``Рассуждение`` toggle next to the
         input field:
         * enabled  - full Thinking tree with vertical branches (``├─``/``└─``);
-        * disabled - compact full-width shimmer line plus one action line.
+        * disabled - one live action line (no full-width spinning bar).
         \"\"\"
         if not getattr(self, "_reasoning_enabled", True):
             w = width if width is not None else getattr(self, "_w", 80)
@@ -40,10 +40,6 @@ new_thinking = """    def _thinking_lines(self, width: int | None = None) -> lis
                 w = 80
             if w < 20:
                 w = 80
-            unit = "⠋ Thinking  "
-            repeat = unit * ((w // len(unit)) + 2)
-            shift = getattr(self, "_frame", 0) % len(unit)
-            shimmer = (repeat[shift:] + repeat[:shift])[:w]
             ops = getattr(self, "ops", []) or []
             current_op = getattr(self, "current_op", None)
             live = ""
@@ -56,7 +52,7 @@ new_thinking = """    def _thinking_lines(self, width: int | None = None) -> lis
             spinner = SPINNER[getattr(self, "_frame", 0) % len(SPINNER)]
             action = f"{spinner} {live}"
             action = action[:w].ljust(w)
-            return [(shimmer, "special"), (action, "special")]
+            return [(action, "special")]
         out: list[tuple[str, str]] = []
         if self._mode_switch:"""
 rep(old_thinking, new_thinking)
