@@ -241,7 +241,7 @@
          # status / hint line above the log block
 @@ -3885,23 +3972,95 @@
                      live = self.ops[self.current_op]["text"] if self.current_op is not None and self.current_op < len(self.ops) else "Генерация ответа"
-                     self._put(hint_y, 1, f"{frame} {live} · {elapsed:.1f} с · STOP или Ctrl+C — остановить", self._attr("dim"))
+                     self._put(hint_y, 1, f"{frame} {live} · {elapsed:.1f} с · STOP или Ctrl+C — остановить", self._attr("warn"))
                  else:
 -                    self._put(hint_y, 1, "Enter — отправить · клик по ответу — копировать · Ctrl+B — панель · /help", self._attr("dim"))
 +                    if getattr(self, "smart_edit", False):
@@ -591,5 +591,6 @@
 -        show_cat = h >= 36 and right_w >= cat_w + 4
 +        _intro_outro = getattr(self, "_intro_active", False) or getattr(self, "_outro_active", False)
 +        show_cat = h >= 36 and right_w >= cat_w + 4 and not _intro_outro
+         cat_y = h - 1 - cat_h
          bottom_limit = min(h - 2, cat_y - 1) if show_cat else h - 2
  
