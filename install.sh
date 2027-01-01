@@ -99,5 +99,23 @@ exec "$PY" "$LIB_DIR/nanocode-entry.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/nanocode"
 "$BIN_DIR/nanocode" --version >/dev/null 2>&1 || die "nanocode установлен, но не запускается"
+# Add BIN_DIR to PATH once, so plain `nanocode` works after install.
+add_path() {
+  rc="$1"
+  [ -d "$(dirname "$rc")" ] || return 0
+  [ -f "$rc" ] || : > "$rc" 2>/dev/null || return 0
+  grep -qF "$BIN_DIR" "$rc" 2>/dev/null && return 0
+  printf '\n# NanoCode\ncase ":$PATH:" in *":%s:"*) ;; *) export PATH="%s:$PATH" ;; esac\n' "$BIN_DIR" "$BIN_DIR" >> "$rc"
+}
+add_path "$HOME/.bashrc"
+add_path "$HOME/.zshrc"
+add_path "$HOME/.profile"
+add_path "$HOME/.bash_profile"
+if [ -d "${TERMUX_PREFIX_DIR:-/nonexistent}/etc" ]; then
+  add_path "$PREFIX/etc/bash.bashrc"
+fi
 say "Готово: NanoCode установлен в $PREFIX"
+export PATH="$BIN_DIR:$PATH"
 say "Запустите: nanocode"
+say "Если команда не найдена — откройте новый терминал или выполните: export PATH=\"$BIN_DIR:\$PATH\""
+say "Повторно скачивать ничего не нужно: nanocode уже установлен."
