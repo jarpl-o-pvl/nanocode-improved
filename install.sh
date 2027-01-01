@@ -84,6 +84,7 @@ cp -R "$SRC/nanocode" "$LIB_DIR/nanocode"
 [ -f "$SRC/scripts/patch_tui_install.py" ] && "$PY" "$SRC/scripts/patch_tui_install.py" "$LIB_DIR/nanocode/tui.py" || true
 [ -f "$SRC/scripts/patch_reasoning_toggle.py" ] && "$PY" "$SRC/scripts/patch_reasoning_toggle.py" "$LIB_DIR/nanocode/tui.py" || true
 [ -f "$SRC/scripts/patch_smart_edit.py" ] && "$PY" "$SRC/scripts/patch_smart_edit.py" "$LIB_DIR/nanocode/tui.py" || true
+[ -f "$SRC/scripts/patch_windows.py" ] && "$PY" "$SRC/scripts/patch_windows.py" "$LIB_DIR" || true
 find "$LIB_DIR" -type d -name __pycache__ -prune -exec rm -rf {} + 2>/dev/null || true
 cat > "$LIB_DIR/nanocode-entry.py" <<'PYEOF'
 #!/usr/bin/env python3
