@@ -33,14 +33,16 @@ if __name__ == "__main__":
 @echo off
 python "$Entry" %*
 "@ | Set-Content -Path $Launcher -Encoding ASCII
-    # Add bin dir to user PATH if missing.
+    # Add bin dir to user PATH if missing, and to the current session too.
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($userPath -notlike "*$BinDir*") {
         [Environment]::SetEnvironmentVariable("Path", "$userPath;$BinDir", "User")
         Write-Host "Added $BinDir to user PATH. Restart terminal."
     }
+    if ($env:Path -notlike "*$BinDir*") { $env:Path = "$env:Path;$BinDir" }
     Write-Host "NanoCode installed to $Prefix"
     Write-Host "Run: nanocode"
+    Write-Host "No need to download again: nanocode is installed."
 } finally {
     Remove-Item $Tmp -Recurse -Force -ErrorAction SilentlyContinue
 }
