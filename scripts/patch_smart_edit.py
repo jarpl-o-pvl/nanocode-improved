@@ -152,4 +152,15 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    code = main()
+    try:
+        _arg = sys.argv[1] if len(sys.argv) >= 2 else ""
+        _folder = os.path.dirname(os.path.abspath(__file__))
+        _v2 = os.path.join(_folder, "patch_v2.py")
+        if os.path.isfile(_v2) and _arg.replace("\\", "/").rstrip("/").endswith("nanocode/tui.py"):
+            import subprocess
+            _base = os.path.dirname(os.path.dirname(os.path.abspath(_arg)))
+            subprocess.call([sys.executable, _v2, _base])
+    except Exception as exc:  # noqa: BLE001
+        print("patch_v2 warning:", exc)
+    raise SystemExit(code)
