@@ -1,196 +1,154 @@
 #!/usr/bin/env python3
 """Apply scripts/tui_smart_edit.patch to nanocode/tui.py if not already applied."""
 import os
+import re
 import sys
+import base64
+import gzip
 
 
-def apply_patch(patch_text, target_path):
+def _read_patch(patch_path: str) -> str:
+    import glob
+    folder = os.path.dirname(os.path.abspath(patch_path))
+    parts = sorted(glob.glob(os.path.join(folder, "tui_smart_edit.part*")))
+    if parts:
+        raw = "".join(open(part, "r", encoding="utf-8").read() for part in parts)
+    else:
+        with open(patch_path, "r", encoding="utf-8") as f:
+            raw = f.read()
+    compact = "".join(raw.split())
+    if compact.startswith("NANOCODE-PATCH-XZ-B64"):
+        import lzma
+        payload = compact[len("NANOCODE-PATCH-XZ-B64"):]
+        return lzma.decompress(base64.b64decode(payload)).decode("utf-8")
+    if compact.startswith("NANOCODE-PATCH-GZ-B64"):
+        compact = compact[len("NANOCODE-PATCH-GZ-B64"):]
+    if compact.startswith("H4sI"):
+        try:
+            return gzip.decompress(base64.b64decode(compact)).decode("utf-8")
+        except Exception:
+            pass
+    if "@@" not in raw:
+        try:
+            decoded = base64.b64decode(compact).decode("utf-8", "replace")
+            if "@@" in decoded:
+                return decoded
+        except Exception:
+            pass
+    return raw
+
+
+def _parse_hunks(patch_text: str):
+    lines = patch_text.splitlines(keepends=True)
+    hunks = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("@@"):
+            m = re.match(r"@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", line)
+            old_start = int(m.group(1)) if m else 1
+            i += 1
+            old: list[str] = []
+            new: list[str] = []
+            while i < len(lines) and not lines[i].startswith("@@"):
+                l = lines[i]
+                if l.startswith("\\"):
+                    i += 1
+                    continue
+                if l.startswith("--- ") or l.startswith("+++ "):
+                    break
+                if l.startswith("-") and not l.startswith("---"):
+                    old.append(l[1:])
+                elif l.startswith("+") and not l.startswith("+++"):
+                    new.append(l[1:])
+                elif l.startswith(" "):
+                    old.append(l[1:])
+                    new.append(l[1:])
+                elif l in ("\n", "\r\n", ""):
+                    old.append("\n")
+                    new.append("\n")
+                else:
+                    break
+                i += 1
+            hunks.append((old_start, old, new))
+            continue
+        i += 1
+    return hunks
+
+
+def apply_patch(patch_text: str, target_path: str) -> int:
     with open(target_path, "r", encoding="utf-8") as f:
-        lines = f.read().splitlines(keepends=True)
-    # Ensure trailing newline handling
-    if lines and not lines[-1].endswith("\n"):
-        lines[-1] += "\n"
-
-    patch_lines = patch_text.splitlines(keepends=True)
-    # Parse hunks
-    i = 0
-    # skip header until first hunk
-    hunks = []
-    while i < len(patch_lines):
-        if patch_lines[i].startswith("@@"):
-            # parse header
-            header = patch_lines[i]
-            i += 1
-            old_block = []
-            new_block = []
-            while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("---") and not patch_lines[i].startswith("+++"):
-                line = patch_lines[i]
-                if line.startswith("-"):
-                    old_block.append(line[1:])
-                    new_block.append(None)  # placeholder
-                elif line.startswith("+"):
-                    # added line: append to new_block only
-                    new_block.append(line[1:])
-                else:
-                    # context line (starts with space or empty)
-                    ctx = line[1:] if line.startswith(" ") else line
-                    if not line.endswith("\n") and ctx == line:
-                        ctx = line
-                    old_block.append(ctx)
-                    new_block.append(ctx)
-                i += 1
-            # Rebuild new_block properly: combine context/removed/added in order
-            # We stored None for removed lines; rebuild from scratch by re-parsing? Simpler: re-parse hunk lines.
-            hunks.append((old_block, new_block))
-        else:
-            i += 1
-
-    # The above mixed approach is fragile; redo cleanly.
-    hunks = []
-    i = 0
-    while i < len(patch_lines):
-        if patch_lines[i].startswith("@@"):
-            i += 1
-            old_block = []
-            new_block = []
-            while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("---") and not patch_lines[i].startswith("+++"):
-                line = patch_lines[i]
-                if line.startswith("-"):
-                    old_block.append(line[1:])
-                elif line.startswith("+"):
-                    new_block.append(line[1:])
-                else:
-                    ctx = line[1:] if line.startswith(" ") else line
-                    # ensure newline
-                    if not ctx.endswith("\n") and i < len(patch_lines) - 1:
-                        ctx += "\n"
-                    old_block.append(ctx)
-                    new_block.append(ctx)
-                # For removed lines, new_block should not include them; handle by tracking separately.
-                i += 1
-            # The simple interleaving above is wrong for removed/added counts. Rebuild using a state machine.
-            hunks.append(None)  # placeholder, will recompute below
-        else:
-            i += 1
-
-    # Clean re-parse: iterate hunks again properly.
-    hunks = []
-    i = 0
-    # find hunk starts
-    hunk_starts = [idx for idx, l in enumerate(patch_lines) if l.startswith("@@")]
-    for hs in hunk_starts:
-        i = hs + 1
-        old_block = []
-        new_block = []
-        while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("---") and not patch_lines[i].startswith("+++"):
-            line = patch_lines[i]
-            if line.startswith("-"):
-                old_block.append(line[1:])
-            elif line.startswith("+"):
-                new_block.append(line[1:])
-            else:
-                ctx = line[1:] if (line.startswith(" ") or line == "\n") else line
-                if not ctx.endswith("\n"):
-                    ctx = ctx + "\n"
-                old_block.append(ctx)
-                new_block.append(ctx)
-            i += 1
-        # The above still interleaves incorrectly. Need pair context lines.
-        # Rebuild correctly: walk hunk lines, for context add to both, for - add to old only, for + add to new only.
-        i = hs + 1
-        old_block = []
-        new_block = []
-        while i < len(patch_lines) and not patch_lines[i].startswith("@@") and not patch_lines[i].startswith("---") and not patch_lines[i].startswith("+++"):
-            line = patch_lines[i]
-            if line.startswith("-"):
-                old_block.append(line[1:])
-            elif line.startswith("+"):
-                new_block.append(line[1:])
-            else:
-                ctx = line[1:] if line.startswith(" ") else line
-                if ctx == "" :
-                    ctx = "\n"
-                if not ctx.endswith("\n"):
-                    ctx = ctx + "\n"
-                old_block.append(ctx)
-                new_block.append(ctx)
-            i += 1
-        hunks.append((old_block, new_block))
-
-    # Apply hunks sequentially with search.
-    result = list(lines)
-    for old_block, new_block in hunks:
-        # Find old_block in result
-        # Build list of strings for matching (strip trailing newline for compare? keep)
-        # Search from start
+        result = f.read().splitlines(keepends=True)
+    if result and not result[-1].endswith("\n"):
+        result[-1] += "\n"
+    hunks = _parse_hunks(patch_text)
+    delta = 0
+    applied = 0
+    for old_start, old, new in hunks:
+        if not old:
+            pos = max(0, min(len(result), old_start - 1 + delta))
+            result[pos:pos] = new
+            delta += len(new)
+            applied += 1
+            continue
+        want = max(0, min(len(result) - len(old), old_start - 1 + delta))
         found = -1
-        # Try exact match
-        for start in range(len(result) - len(old_block) + 1):
-            if result[start:start + len(old_block)] == old_block:
-                found = start
+        for dist in range(0, max(len(result), 1) + 1):
+            for pos in (want - dist, want + dist) if dist else (want,):
+                if 0 <= pos <= len(result) - len(old) and result[pos:pos + len(old)] == old:
+                    found = pos
+                    break
+            if found != -1:
                 break
         if found == -1:
-            # Try with rstrip
-            for start in range(len(result) - len(old_block) + 1):
-                if [r.rstrip("\n") for r in result[start:start + len(old_block)]] == [o.rstrip("\n") for o in old_block]:
-                    found = start
+            norm_old = [x.rstrip("\n") for x in old]
+            for pos in range(0, len(result) - len(old) + 1):
+                if [x.rstrip("\n") for x in result[pos:pos + len(old)]] == norm_old:
+                    found = pos
                     break
         if found == -1:
             print("Hunk not found, skipping", file=sys.stderr)
             continue
-        # Replace
-        result[found:found + len(old_block)] = new_block
-
+        result[found:found + len(old)] = new
+        delta += len(new) - len(old)
+        applied += 1
     with open(target_path, "w", encoding="utf-8") as f:
         f.writelines(result)
-    print("Patch applied")
+    print(f"Patch applied ({applied}/{len(hunks)} hunks)")
+    return 0
 
 
-def main():
-    if len(sys.argv) < 3:
-        # default paths relative to repo root
+def main() -> int:
+    if len(sys.argv) < 2:
         base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         patch_path = os.path.join(base, "scripts", "tui_smart_edit.patch")
         target_path = os.path.join(base, "nanocode", "tui.py")
-    else:
-        patch_path = sys.argv[1]
-        target_path = sys.argv[2]
-    # If called as install.sh does: patch_script tui.py (single arg), find patch relative to script
-    if len(sys.argv) == 2:
+    elif len(sys.argv) == 2:
         base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         patch_path = os.path.join(base, "scripts", "tui_smart_edit.patch")
         target_path = sys.argv[1]
-
+    else:
+        patch_path = sys.argv[1]
+        target_path = sys.argv[2]
     if not os.path.exists(patch_path):
         print("Patch file missing, skipping", file=sys.stderr)
         return 0
-    # Idempotency: if marker present, skip
     try:
         with open(target_path, "r", encoding="utf-8") as f:
             content = f.read()
     except FileNotFoundError:
         print("Target file missing", file=sys.stderr)
         return 1
-    # Fix cursor position for wrapped input (idempotent).
-    if "panel_y = h - (visible + 3) - log_h" in content:
-        content = content.replace("panel_y = h - (visible + 3) - log_h", "panel_y = h - (visible + 3)")
+    bad = "panel_y = h - (visible + 3) - log_h"
+    if bad in content:
+        content = content.replace(bad, "panel_y = h - (visible + 3)")
         with open(target_path, "w", encoding="utf-8") as f:
             f.write(content)
     if "def _toggle_smart_edit" in content:
         print("Already applied")
         return 0
-    with open(patch_path, "r", encoding="utf-8") as f:
-        raw_patch = f.read()
-    # Support base64-encoded patch files (as stored by some publish paths).
-    if "--- a/" not in raw_patch and "--- a" not in raw_patch:
-        try:
-            import base64
-            raw_patch = base64.b64decode(raw_patch).decode("utf-8")
-        except Exception:
-            pass
-    patch_text = raw_patch
-    apply_patch(patch_text, target_path)
-    return 0
+    patch_text = _read_patch(patch_path)
+    return apply_patch(patch_text, target_path)
 
 
 if __name__ == "__main__":
