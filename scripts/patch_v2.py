@@ -1,21 +1,30 @@
-"""Apply the NanoCode v2 update (modes, Faster limits, Thinking UI) to an installed copy.
+"""Apply the NanoCode v2/v3 updates to an installed copy.
 
 Usage: python patch_v2.py <lib_dir>
-Edits are stored compressed in scripts/v2_data*.txt and applied idempotently.
+
+Edits and new modules are stored compressed in scripts/v2_data*.txt (chunks
+are joined in natural order: v2_data1, v2_data2, v2_data3, ...). The patcher
+is idempotent: an edit is skipped when its new text is already present, and
+new files are written only when they are missing or different.
 """
 import base64
 import gzip
 import json
 import lzma
+import re
 import sys
 from pathlib import Path
 
 
+def _sort_key(path: Path):
+    return [int(part) if part.isdigit() else part for part in re.split(r"(\d+)", path.name)]
+
+
 def load_edits() -> dict:
     here = Path(__file__).resolve().parent
+    parts = sorted(here.glob("v2_data*.txt"), key=_sort_key)
     joined = "".join(
-        "".join(part.read_text(encoding="utf-8").split())
-        for part in sorted(here.glob("v2_data*.txt"))
+        "".join(part.read_text(encoding="utf-8").split()) for part in parts
     )
     data = base64.b64decode(joined)
     try:
@@ -25,21 +34,53 @@ def load_edits() -> dict:
     return json.loads(raw.decode("utf-8"))
 
 
+def install_new_files(base: Path, files: dict) -> tuple[int, int]:
+    created = 0
+    updated = 0
+    for rel, content in (files or {}).items():
+        if not isinstance(content, str):
+            continue
+        path = base / rel
+        try:
+            if path.is_file() and path.read_text(encoding="utf-8") == content:
+                continue
+            existed = path.is_file()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+            if existed:
+                updated += 1
+            else:
+                created += 1
+        except OSError as exc:
+            print("patch_v2: ne udalos zapisat " + rel + ": " + str(exc))
+    return created, updated
+
+
 def main() -> int:
     base = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(".")
+    payload = load_edits()
+    created, updated = install_new_files(base, payload.pop("@files", {}) or {})
     applied = 0
     missing = 0
-    for rel, edits in load_edits().items():
+    for rel, edits in payload.items():
+        if not isinstance(edits, list):
+            continue
         path = base / rel
         if not path.is_file():
             print("patch_v2: net faila " + rel + ", propusk")
             missing += 1
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            missing += 1
+            continue
         changed = False
-        for old, new in edits:
+        for item in edits:
+            if not isinstance(item, (list, tuple)) or len(item) != 2:
+                continue
+            old, new = item
             if not new:
-                # Pure deletion: apply while the old text is still there.
                 if old in text:
                     text = text.replace(old, "", 1)
                     changed = True
@@ -55,8 +96,14 @@ def main() -> int:
                 print("patch_v2: fragment ne naiden v " + rel)
                 missing += 1
         if changed:
-            path.write_text(text, encoding="utf-8")
-    print("patch_v2: primeneno %d, ne naideno %d" % (applied, missing))
+            try:
+                path.write_text(text, encoding="utf-8")
+            except OSError as exc:
+                print("patch_v2: ne udalos zapisat " + rel + ": " + str(exc))
+    print(
+        "patch_v2: primeneno %d, ne naideno %d, novyh moduley %d, obnovleno moduley %d"
+        % (applied, missing, created, updated)
+    )
     return 0
 
 
