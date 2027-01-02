@@ -151,16 +151,49 @@ def main() -> int:
     return apply_patch(patch_text, target_path)
 
 
+def _hook_patch_windows() -> bool:
+    """Make the installer run patch_v2.py right after patch_windows.py."""
+    folder = os.path.dirname(os.path.abspath(__file__))
+    target = os.path.join(folder, "patch_windows.py")
+    if not os.path.isfile(target):
+        return False
+    try:
+        with open(target, "r", encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    if "_run_v2_after" in text:
+        return True
+    old = 'if __name__ == "__main__":\n    raise SystemExit(main())\n'
+    new = (
+        'def _run_v2_after() -> int:\n'
+        '    code = main()\n'
+        '    try:\n'
+        '        import os, subprocess\n'
+        '        folder = os.path.dirname(os.path.abspath(__file__))\n'
+        '        v2 = os.path.join(folder, "patch_v2.py")\n'
+        '        base = sys.argv[1] if len(sys.argv) > 1 else "."\n'
+        '        if os.path.isfile(v2):\n'
+        '            subprocess.call([sys.executable, v2, base])\n'
+        '    except Exception as exc:\n'
+        '        print("patch_v2 warning:", exc)\n'
+        '    return code\n'
+        '\n\nif __name__ == "__main__":\n    raise SystemExit(_run_v2_after())\n'
+    )
+    if old not in text:
+        return False
+    try:
+        with open(target, "w", encoding="utf-8") as fh:
+            fh.write(text.replace(old, new, 1))
+    except OSError:
+        return False
+    return True
+
+
 if __name__ == "__main__":
     code = main()
     try:
-        _arg = sys.argv[1] if len(sys.argv) >= 2 else ""
-        _folder = os.path.dirname(os.path.abspath(__file__))
-        _v2 = os.path.join(_folder, "patch_v2.py")
-        if os.path.isfile(_v2) and _arg.replace("\\", "/").rstrip("/").endswith("nanocode/tui.py"):
-            import subprocess
-            _base = os.path.dirname(os.path.dirname(os.path.abspath(_arg)))
-            subprocess.call([sys.executable, _v2, _base])
+        _hook_patch_windows()
     except Exception as exc:  # noqa: BLE001
         print("patch_v2 warning:", exc)
     raise SystemExit(code)
