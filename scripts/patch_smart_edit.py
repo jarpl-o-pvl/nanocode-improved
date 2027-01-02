@@ -152,7 +152,7 @@ def main() -> int:
 
 
 def _hook_patch_windows() -> bool:
-    """Make the installer run patch_v2.py right after patch_windows.py."""
+    """Make the installer run patch_v2.py and patch_v3.py right after patch_windows.py."""
     folder = os.path.dirname(os.path.abspath(__file__))
     target = os.path.join(folder, "patch_windows.py")
     if not os.path.isfile(target):
@@ -171,10 +171,11 @@ def _hook_patch_windows() -> bool:
         '    try:\n'
         '        import os, subprocess\n'
         '        folder = os.path.dirname(os.path.abspath(__file__))\n'
-        '        v2 = os.path.join(folder, "patch_v2.py")\n'
         '        base = sys.argv[1] if len(sys.argv) > 1 else "."\n'
-        '        if os.path.isfile(v2):\n'
-        '            subprocess.call([sys.executable, v2, base])\n'
+        '        for script in ("patch_v2.py", "patch_v3.py"):\n'
+        '            path = os.path.join(folder, script)\n'
+        '            if os.path.isfile(path):\n'
+        '                subprocess.call([sys.executable, path, base])\n'
         '    except Exception as exc:\n'
         '        print("patch_v2 warning:", exc)\n'
         '    return code\n'
